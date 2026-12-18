@@ -74,3 +74,41 @@ forecast, and let CLV over hundreds of bets decide. The obvious
 model upgrades, in order: xG instead of goals, lineups and injuries,
 rest days, and a proper Dixon-Coles fit by maximum likelihood instead
 of fixed rho.
+
+## Round 2: xG, rest days, availability, Dixon-Coles MLE (2026-12-18)
+
+xG from Understat via xgtables.io fixtures (credit Understat), merged
+for 1,900 of 2,050 matches; 2026-27 has no xG file yet and falls back
+to goals. Same tuning/holdout split, blend fixed at 25%.
+
+Tuning Brier (market 0.5587):
+
+| Variant | Brier | Bets | ROI |
+|---|---|---|---|
+| Strengths, goals only | 0.5611 | 34 | -0.1% |
+| Strengths, xG weight 0.5 | 0.5604 | 17 | +29.9% |
+| Strengths, xG weight 0.7 | 0.5602 | 19 | +2.5% |
+| Strengths, xG weight 1.0 | 0.5599 | 27 | +21.3% |
+| Dixon-Coles MLE, half-life 365, goals | 0.5618 | 86 | -43.3% |
+| Dixon-Coles MLE, xG pseudo-likelihood | 0.5606 | 81 | -33.1% |
+| Dixon-Coles MLE, xG, ridge 0.001 | 0.5601 | 75 | -32.7% |
+
+- xG helps monotonically. Default is now pure xG for strengths when
+  xG is present, goals as fallback. Holdout Brier was flat across
+  xG weights (0.6122 to 0.6123), so this rests on tuning plus the
+  principle that xG is the less noisy signal.
+- Dixon-Coles MLE is implemented properly (analytic gradients checked
+  against numeric, fitted rho -0.082 against the assumed -0.08, home
+  advantage 1.20x) but it does not beat the strengths model here and
+  its gated bets lose heavily: it disagrees with the market more and
+  is wrong more. It stays available via `--model dixon-coles`, not
+  the default.
+- Rest days: coefficient swept -0.01 to +0.02, Brier moved by 0.0002.
+  Raw data is confounded (short-rest matches score more, likely the
+  holiday schedule). Mechanism implemented, default coefficient 0.
+- Availability (lineups/injuries): implemented as a caller-supplied
+  multiplier on expected goals (`--home-availability 0.92`). No free
+  historical dataset exists to validate it, so it is labelled
+  unvalidated rather than fitted to nothing.
+- Betting ROIs remain small-sample noise in both directions. Still
+  no proven edge; the model is closer to the market than it was.

@@ -1,8 +1,12 @@
 //! Edgewise CLI. Paper trading only; see README.md.
 
-use edgewise::football::{blend_with_market, parse_results_csv, FootballModel};
+use edgewise::dixon_coles::{DcConfig, DcModel};
+use edgewise::football::{blend_with_market, parse_results_csv, FootballModel, MatchContext};
 use edgewise::grade::Evidence;
-use edgewise::journal::{football_backtest_decay, grade_journal, journal_from_csv, journal_to_csv};
+use edgewise::journal::{
+    football_backtest_config, grade_journal, journal_from_csv, journal_to_csv, BacktestConfig,
+    FootballModelKind,
+};
 use edgewise::market::{
     arbitrage_profit, decimal_odds_to_prob, fair_probabilities, fair_probabilities_power,
     overround, prob_to_decimal_odds, Quote, RiskConfig,
@@ -51,8 +55,11 @@ fn usage() {
          \x20 demo\n\
          \x20 market   --asks 0.40,0.35,0.30 [--model 0.48,0.30,0.22] [--bankroll 1000]\n\
          \x20 football --results data.csv --home Arsenal --away Chelsea [--odds 2.10,3.40,3.60] [--bankroll 1000] [--blend 0.25]\n\
+         \x20          [--model strengths|dixon-coles] [--xg-weight 1.0] [--home-rest 3] [--away-rest 7]\n\
+         \x20          [--home-availability 0.92] [--away-availability 1.0] [--rest-coef 0.0]\n\
          \x20 live     --results data.csv --home Arsenal --away Chelsea --minute 60 --score 1-0 [--reds 0-1]\n\
          \x20 backtest --results data.csv [--min-train 30] [--blend 0.25] [--decay 0.997] [--journal-out journal.csv]\n\
+         \x20          [--model strengths|dixon-coles] [--xg-weight 1.0] [--rest-coef 0.0] [--half-life 365]\n\
          \x20 btc      --spot 100100 --strike 100000 --vol 0.50 --minutes 5 [--ask 0.65]\n\
          \x20 grade    --journal journal.csv [--out-of-sample]\n\
          \x20 simulate --win-p 0.55 --price 0.50 --stake 0.02 --bets 500\n\n\
@@ -175,11 +182,46 @@ fn load_results(f: &HashMap<String, String>) -> Vec<edgewise::football::MatchRes
 
 fn cmd_football(f: &HashMap<String, String>) {
     let results = load_results(f);
-    let model = FootballModel::fit(&results);
+    let mut model = FootballModel::default();
+    model.xg_weight = num(f, "xg-weight", 1.0);
+    for r in &results {
+        model.update(r);
+    }
     let home = f.get("home").cloned().unwrap_or_else(|| "Home".into());
     let away = f.get("away").cloned().unwrap_or_else(|| "Away".into());
-    let (lh, la) = model.expected_goals(&home, &away);
-    let markets = model.markets(&home, &away);
+    let context = MatchContext {
+        home_rest_days: f.get("home-rest").and_then(|v| v.parse().ok()),
+        away_rest_days: f.get("away-rest").and_then(|v| v.parse().ok()),
+        home_availability: num(f, "home-availability", 1.0),
+        away_availability: num(f, "away-availability", 1.0),
+        rest_coef: num(f, "rest-coef", 0.0),
+    };
+    let use_dc = f.get("model").map(|m| m == "dixon-coles").unwrap_or(false);
+    let (lh, la, markets) = if use_dc {
+        let dc = DcModel::fit(
+            &results,
+            &DcConfig {
+                half_life_days: num(f, "half-life", 365.0),
+                xg_weight: num(f, "dc-xg-weight", 0.0),
+                ridge: num(f, "dc-ridge", 0.001),
+                ..DcConfig::default()
+            },
+        );
+        println!(
+            "Dixon-Coles MLE fit: {} matches, home advantage {:.2}x, rho {:.3}, log-likelihood per match {:.3}",
+            dc.matches_fitted,
+            dc.home_adv.exp(),
+            dc.rho,
+            dc.log_likelihood
+        );
+        let (lh, la) = dc.expected_goals(&home, &away);
+        let (lh, la) = context.adjust(lh, la);
+        (lh, la, dc.markets_context(&home, &away, &context))
+    } else {
+        let (lh, la) = model.expected_goals(&home, &away);
+        let (lh, la) = context.adjust(lh, la);
+        (lh, la, model.markets_context(&home, &away, &context))
+    };
     println!(
         "{home} vs {away} | fitted on {} matches | Elo {:.0} vs {:.0} (home expectancy {})",
         model.matches_seen,
@@ -297,13 +339,26 @@ fn cmd_live(f: &HashMap<String, String>) {
 fn cmd_backtest(f: &HashMap<String, String>) {
     let results = load_results(f);
     let risk = risk_from(f);
-    let report = football_backtest_decay(
-        &results,
-        num(f, "min-train", 30.0) as usize,
-        num(f, "blend", 0.25),
-        &risk,
-        num(f, "decay", 0.997),
-    );
+    let config = BacktestConfig {
+        blend_weight: num(f, "blend", 0.25),
+        decay_per_match: num(f, "decay", 0.997),
+        xg_weight: num(f, "xg-weight", 1.0),
+        rest_coef: num(f, "rest-coef", 0.0),
+        kind: if f.get("model").map(|m| m == "dixon-coles").unwrap_or(false) {
+            FootballModelKind::DixonColes
+        } else {
+            FootballModelKind::Strengths
+        },
+        dc: DcConfig {
+            half_life_days: num(f, "half-life", 365.0),
+            xg_weight: num(f, "dc-xg-weight", 0.0),
+            ridge: num(f, "dc-ridge", 0.001),
+            ..DcConfig::default()
+        },
+        dc_refit_every: num(f, "dc-refit", 100.0) as usize,
+    };
+    let report =
+        football_backtest_config(&results, num(f, "min-train", 30.0) as usize, &risk, &config);
     if let Some(path) = f.get("journal-out") {
         match std::fs::write(path, journal_to_csv(&report.journal)) {
             Ok(()) => println!("Journal written to {path} ({} bets)", report.bets),

@@ -96,9 +96,10 @@ CLV t of 4.9, the BTC 74% and 9c edge, and the variance simulation
 
 - **Base rates first.** League home and away scoring rates, shrunk
   toward typical values until the data earns its say.
-- **Attack and defence strengths** from goals for and against, each
-  shrunk toward league average by 5 prior matches, so one 5-0 win does
-  not make a team elite.
+- **Attack and defence strengths** from xG when the data carries it
+  (goals as fallback), each shrunk toward league average by 5 prior
+  matches, so one 5-0 win does not make a team elite. xG improved
+  Brier monotonically in the EPL backtest.
 - **Expected goals** per side, then a Poisson score matrix with the
   Dixon-Coles low-score correction. 1X2, over/under 2.5, BTTS and
   correct score all read off the same matrix, so they never contradict
@@ -113,6 +114,15 @@ CLV t of 4.9, the BTC 74% and 9c edge, and the variance simulation
   weight only with out-of-sample evidence.
 - **In-play:** remaining expected goals scale with time left, red cards
   adjust both rates. Those multipliers are approximations.
+- **Context:** rest days (computed from match dates in backtests) and
+  squad availability multipliers for lineups and injuries
+  (`--home-availability 0.92`). Rest showed no measurable effect in
+  the EPL data, so its coefficient defaults to 0; availability is
+  unvalidated because no free historical dataset exists.
+- **Dixon-Coles MLE** (`--model dixon-coles`): joint maximum-likelihood
+  fit of attack, defence, home advantage and rho with time decay and
+  an optional xG pseudo-likelihood. It did not beat the strengths
+  model on EPL data, so it is not the default.
 - **Backtest is walk-forward:** every match is predicted from prior
   matches only, graded against the base rate and the market, with
   simulated bets only where the gate passes.
@@ -123,9 +133,9 @@ CLV t of 4.9, the BTC 74% and 9c edge, and the variance simulation
   sample backtest shows the market ahead, and real markets are sharper
   than the synthetic one. The value here is discipline: fair prices,
   gated edges, fractional Kelly, and grading that cannot flatter you.
-- Strengths use goals only, decayed at 0.997 per match so old squads
-  fade. See BACKTEST.md for the real-data verdict: close to the market
-  on Brier, no proven betting edge. No xG, lineups, injuries, rest days or
+- Strengths decay at 0.997 per match so old squads fade. See
+  BACKTEST.md for the real-data verdict: close to the market on
+  Brier, no proven betting edge. No xG, lineups, injuries, rest days or
   motivation. Those are the obvious next inputs, in that order.
 - One league at a time; strengths are not comparable across leagues.
 - Model error defaults to 3 points. If your true error is larger, the
@@ -141,7 +151,8 @@ src/prob.rs      Bayes, shrinkage, normal CDF and quantile
 src/market.rs    quotes, overround, edge gate, Kelly, risk caps
 src/grade.rs     Brier, calibration, bias, t, CLV, evidence
 src/sim.rs       Monte Carlo, bootstrap, Kelly growth curve
-src/football.rs  Elo, strengths, score matrix, live markets, CSV
+src/football.rs  Elo, xG strengths, context, score matrix, live, CSV
+src/dixon_coles.rs  maximum-likelihood Dixon-Coles fit
 src/btc.rs       digital option
 src/trade.rs     decision engine, paper venue, Venue trait
 src/journal.rs   forecast journal, strategy check, backtest

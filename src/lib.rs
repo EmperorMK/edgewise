@@ -13,8 +13,10 @@
 //!   t statistics, trades needed, Bonferroni, deflated Sharpe, CLV,
 //!   evidence levels (05, 06, 07, 08, 09, 17)
 //! - `sim`: Monte Carlo variance, bootstrap, Kelly growth curve (10, 12)
-//! - `football`: Elo plus shrunk attack/defence strengths, Poisson score
+//! - `football`: Elo plus shrunk attack/defence strengths (xG-weighted),
+//!   rest and availability context, Poisson score
 //!   matrix with Dixon-Coles correction, 1X2 / totals / BTTS, in-play
+//! - `dixon_coles`: maximum-likelihood Dixon-Coles fit with time decay
 //! - `btc`: the 15 minute digital option worked case (15)
 //! - `trade`: candidate evaluation, ranking, paper venue, `Venue` trait
 //! - `journal`: forecast log, grading, trial log, one-page strategy
@@ -24,6 +26,7 @@
 //! plugs in behind `trade::Venue` once the evidence earns it.
 
 pub mod btc;
+pub mod dixon_coles;
 pub mod football;
 pub mod grade;
 pub mod journal;

@@ -2,12 +2,14 @@
 //! backtest. Guide sections 05, 08, 09, 16 and 17: log every forecast
 //! before you trade, count every idea you tested, keep a holdout.
 
-use crate::football::{blend_with_market, FootballModel, MatchResult};
+use crate::dixon_coles::{DcConfig, DcModel};
+use crate::football::{blend_with_market, date_to_days, FootballModel, MatchContext, MatchResult};
 use crate::grade::{
     brier, brier_skill, calibration, clv, edge_over_price, evidence_level, log_loss, trades_needed,
     Evidence, Resolved,
 };
 use crate::market::{decimal_odds_to_prob, fair_probabilities, kelly_decimal_odds, RiskConfig};
+use std::collections::HashMap;
 
 /// One logged forecast. Written before the trade, settled after.
 #[derive(Debug, Clone)]
@@ -310,6 +312,38 @@ pub fn football_backtest(
     football_backtest_decay(results, min_train, blend_weight, risk, 1.0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootballModelKind {
+    Strengths,
+    DixonColes,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BacktestConfig {
+    pub blend_weight: f64,
+    pub decay_per_match: f64,
+    pub xg_weight: f64,
+    pub rest_coef: f64,
+    pub kind: FootballModelKind,
+    pub dc: DcConfig,
+    /// Refit Dixon-Coles every this many matches (it is a batch fit).
+    pub dc_refit_every: usize,
+}
+
+impl Default for BacktestConfig {
+    fn default() -> Self {
+        Self {
+            blend_weight: 0.25,
+            decay_per_match: 0.997,
+            xg_weight: 1.0, // pure xG when present, see BACKTEST.md
+            rest_coef: 0.0,
+            kind: FootballModelKind::Strengths,
+            dc: DcConfig::default(),
+            dc_refit_every: 100,
+        }
+    }
+}
+
 pub fn football_backtest_decay(
     results: &[MatchResult],
     min_train: usize,
@@ -317,8 +351,26 @@ pub fn football_backtest_decay(
     risk: &RiskConfig,
     decay_per_match: f64,
 ) -> BacktestReport {
+    let config = BacktestConfig {
+        blend_weight,
+        decay_per_match,
+        ..BacktestConfig::default()
+    };
+    football_backtest_config(results, min_train, risk, &config)
+}
+
+pub fn football_backtest_config(
+    results: &[MatchResult],
+    min_train: usize,
+    risk: &RiskConfig,
+    config: &BacktestConfig,
+) -> BacktestReport {
+    let blend_weight = config.blend_weight;
     let mut model = FootballModel::default();
-    model.decay_per_match = decay_per_match;
+    model.decay_per_match = config.decay_per_match;
+    model.xg_weight = config.xg_weight;
+    let mut dc_model: Option<DcModel> = None;
+    let mut last_played: HashMap<String, i64> = HashMap::new();
     let mut base_counts = [0.0_f64; 3];
     let (mut model_brier, mut base_brier, mut market_brier) = (0.0, 0.0, 0.0);
     let mut market_n = 0usize;
@@ -334,7 +386,29 @@ pub fn football_backtest_decay(
             std::cmp::Ordering::Less => 2,
         };
         if i >= min_train {
-            let markets = model.markets(&r.home, &r.away);
+            let today = date_to_days(&r.date);
+            let rest = |team: &str| match (today, last_played.get(team)) {
+                (Some(t), Some(prev)) => Some((t - prev) as f64),
+                _ => None,
+            };
+            let context = MatchContext {
+                home_rest_days: rest(&r.home),
+                away_rest_days: rest(&r.away),
+                rest_coef: config.rest_coef,
+                ..MatchContext::default()
+            };
+            let markets = match config.kind {
+                FootballModelKind::Strengths => model.markets_context(&r.home, &r.away, &context),
+                FootballModelKind::DixonColes => {
+                    if dc_model.is_none() || i % config.dc_refit_every.max(1) == 0 {
+                        dc_model = Some(DcModel::fit(&results[..i], &config.dc));
+                    }
+                    dc_model
+                        .as_ref()
+                        .expect("fitted above")
+                        .markets_context(&r.home, &r.away, &context)
+                }
+            };
             let raw = markets.one_x_two();
             let probs: Vec<f64> = match r.odds {
                 Some(odds) => {
@@ -411,6 +485,10 @@ pub fn football_backtest_decay(
             }
         }
         base_counts[actual] += 1.0;
+        if let Some(today) = date_to_days(&r.date) {
+            last_played.insert(r.home.clone(), today);
+            last_played.insert(r.away.clone(), today);
+        }
         model.update(r);
     }
 
@@ -492,6 +570,8 @@ mod tests {
                 away_goals: ag,
                 odds: Some([1.50, 4.00, 6.00]),
                 closing_odds: None,
+                home_xg: None,
+                away_xg: None,
             });
         }
         let report = football_backtest(&results, 10, 0.5, &RiskConfig::default());

@@ -23,6 +23,75 @@ pub struct MatchResult {
     pub odds: Option<[f64; 3]>,
     /// Optional closing decimal 1X2 odds, for CLV.
     pub closing_odds: Option<[f64; 3]>,
+    /// Optional expected goals. When present, strengths learn from a
+    /// blend of goals and xG instead of goals alone: xG is the less
+    /// noisy measure of how a team actually played.
+    pub home_xg: Option<f64>,
+    pub away_xg: Option<f64>,
+}
+
+/// Days since civil epoch for a YYYY-MM-DD date (Howard Hinnant's
+/// algorithm), for rest-day arithmetic without a date crate.
+pub fn date_to_days(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe)
+}
+
+/// Match context the base model cannot see: rest and squad availability
+/// (lineups and injuries summarized as a multiplier on attacking output,
+/// 1.0 is a full-strength side, 0.92 a key attacker missing, and so on).
+/// Availability has no free historical dataset, so it is an input the
+/// caller supplies from team news, not something fitted here.
+#[derive(Debug, Clone, Copy)]
+pub struct MatchContext {
+    pub home_rest_days: Option<f64>,
+    pub away_rest_days: Option<f64>,
+    pub home_availability: f64,
+    pub away_availability: f64,
+    /// Expected-goals change per rest day away from a 5-day baseline,
+    /// capped. Default 0: raw EPL data shows a small, confounded rest
+    /// effect, so the coefficient is fitted by backtest, not assumed.
+    pub rest_coef: f64,
+}
+
+impl Default for MatchContext {
+    fn default() -> Self {
+        Self {
+            home_rest_days: None,
+            away_rest_days: None,
+            home_availability: 1.0,
+            away_availability: 1.0,
+            rest_coef: 0.0,
+        }
+    }
+}
+
+impl MatchContext {
+    pub fn rest_factor(&self, rest_days: Option<f64>) -> f64 {
+        match rest_days {
+            None => 1.0,
+            Some(days) => {
+                let capped = days.clamp(2.0, 8.0);
+                1.0 + self.rest_coef * (capped - 5.0)
+            }
+        }
+    }
+    /// Apply rest and availability to expected goals.
+    pub fn adjust(&self, lambda_home: f64, lambda_away: f64) -> (f64, f64) {
+        (
+            lambda_home * self.rest_factor(self.home_rest_days) * self.home_availability,
+            lambda_away * self.rest_factor(self.away_rest_days) * self.away_availability,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,6 +117,9 @@ pub struct FootballModel {
     /// halves the weight of a match after about 231 further matches,
     /// so last season's squad stops dominating this season's strengths.
     pub decay_per_match: f64,
+    /// Weight on xG versus goals when learning strengths, 0 to 1.
+    /// Only applies to matches that carry xG.
+    pub xg_weight: f64,
 }
 
 impl Default for FootballModel {
@@ -62,6 +134,7 @@ impl Default for FootballModel {
             rho: -0.08,
             elo_home_advantage: 60.0,
             decay_per_match: 0.997, // tuned on EPL 2021-25, see BACKTEST.md
+            xg_weight: 1.0,         // pure xG when present, see BACKTEST.md
         }
     }
 }
@@ -135,14 +208,23 @@ impl FootballModel {
         self.team_mut(&r.home).elo += delta;
         self.team_mut(&r.away).elo -= delta;
 
+        let w = self.xg_weight.clamp(0.0, 1.0);
+        let eff_home = match r.home_xg {
+            Some(xg) => (1.0 - w) * r.home_goals as f64 + w * xg,
+            None => r.home_goals as f64,
+        };
+        let eff_away = match r.away_xg {
+            Some(xg) => (1.0 - w) * r.away_goals as f64 + w * xg,
+            None => r.away_goals as f64,
+        };
         let h = self.team_mut(&r.home);
         h.matches += 1.0;
-        h.goals_for += r.home_goals as f64;
-        h.goals_against += r.away_goals as f64;
+        h.goals_for += eff_home;
+        h.goals_against += eff_away;
         let a = self.team_mut(&r.away);
         a.matches += 1.0;
-        a.goals_for += r.away_goals as f64;
-        a.goals_against += r.home_goals as f64;
+        a.goals_for += eff_away;
+        a.goals_against += eff_home;
     }
 
     pub fn elo(&self, team: &str) -> f64 {
@@ -230,6 +312,17 @@ impl FootballModel {
         markets_from_matrix(&self.score_matrix(home, away), 0, 0)
     }
 
+    pub fn markets_context(
+        &self,
+        home: &str,
+        away: &str,
+        context: &MatchContext,
+    ) -> FootballMarkets {
+        let (lh, la) = self.expected_goals(home, away);
+        let (lh, la) = context.adjust(lh, la);
+        markets_from_lambdas(lh, la, self.rho)
+    }
+
     /// In-play 1X2 and totals given the minute, current score and red
     /// cards. Remaining expected goals scale with time left; a red card
     /// cuts the short-handed side's rate and lifts the opponent's.
@@ -281,6 +374,37 @@ impl FootballMarkets {
 }
 
 #[allow(clippy::needless_range_loop)] // h and a are the scoreline
+/// Markets from expected goals and a Dixon-Coles rho. Shared by the
+/// strengths model and the maximum-likelihood Dixon-Coles fit.
+pub fn markets_from_lambdas(lambda_home: f64, lambda_away: f64, rho: f64) -> FootballMarkets {
+    let max = 10usize;
+    let mut m = vec![vec![0.0; max + 1]; max + 1];
+    let mut total = 0.0;
+    for h in 0..=max {
+        for a in 0..=max {
+            let mut p = poisson_pmf(lambda_home, h as u32) * poisson_pmf(lambda_away, a as u32);
+            let tau = match (h, a) {
+                (0, 0) => 1.0 - lambda_home * lambda_away * rho,
+                (0, 1) => 1.0 + lambda_home * rho,
+                (1, 0) => 1.0 + lambda_away * rho,
+                (1, 1) => 1.0 - rho,
+                _ => 1.0,
+            };
+            p *= tau.max(0.0);
+            m[h][a] = p;
+            total += p;
+        }
+    }
+    if total > 0.0 {
+        for row in m.iter_mut() {
+            for cell in row.iter_mut() {
+                *cell /= total;
+            }
+        }
+    }
+    markets_from_matrix(&m, 0, 0)
+}
+
 fn markets_from_matrix(m: &[Vec<f64>], base_home: u32, base_away: u32) -> FootballMarkets {
     let (mut hw, mut dr, mut aw, mut over, mut btts) = (0.0, 0.0, 0.0, 0.0, 0.0);
     let mut scores: Vec<((u32, u32), f64)> = Vec::new();
@@ -333,7 +457,7 @@ pub fn blend_with_market(model: &[f64], market_fair: &[f64], weight: f64) -> Vec
 
 /// Parse results CSV. Header row required; columns:
 /// date,home,away,home_goals,away_goals[,odds_home,odds_draw,odds_away
-/// [,closing_home,closing_draw,closing_away]]
+/// [,closing_home,closing_draw,closing_away[,home_xg,away_xg]]]
 /// Team names must not contain commas.
 pub fn parse_results_csv(text: &str) -> Result<Vec<MatchResult>, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
@@ -348,6 +472,7 @@ pub fn parse_results_csv(text: &str) -> Result<Vec<MatchResult>, String> {
         idx("away_goals").ok_or("missing away_goals column")?,
     );
     let odds_idx = (idx("odds_home"), idx("odds_draw"), idx("odds_away"));
+    let xg_idx = (idx("home_xg"), idx("away_xg"));
     let closing_idx = (
         idx("closing_home"),
         idx("closing_draw"),
@@ -382,6 +507,8 @@ pub fn parse_results_csv(text: &str) -> Result<Vec<MatchResult>, String> {
             away_goals: parse_goals(i_ag)?,
             odds: parse_odds(odds_idx),
             closing_odds: parse_odds(closing_idx),
+            home_xg: xg_idx.0.and_then(|i| get(i).parse().ok()),
+            away_xg: xg_idx.1.and_then(|i| get(i).parse().ok()),
         });
     }
     Ok(out)
@@ -400,6 +527,8 @@ mod tests {
             away_goals: ag,
             odds: None,
             closing_odds: None,
+            home_xg: None,
+            away_xg: None,
         }
     }
 
@@ -466,13 +595,55 @@ mod tests {
         for _ in 0..20 {
             results.push(result("Strong", "Weak", 0, 1));
         }
-        let mut decayed = FootballModel::default();
-        decayed.decay_per_match = 0.95;
+        let mut decayed = FootballModel {
+            decay_per_match: 0.95,
+            ..FootballModel::default()
+        };
         for r in &results {
             decayed.update(r);
         }
         let undecayed = FootballModel::fit(&results);
         assert!(decayed.attack("Strong") < undecayed.attack("Strong"));
+    }
+
+    #[test]
+    fn xg_strengths_learn_from_chances_not_finishing() {
+        // Same goals, very different xG: the xG model must rate the
+        // team creating chances above the team riding its luck.
+        let mut lucky = Vec::new();
+        let mut creating = Vec::new();
+        for _ in 0..10 {
+            let mut r = result("Lucky", "Opp", 1, 0);
+            r.home_xg = Some(0.4);
+            r.away_xg = Some(1.8);
+            lucky.push(r);
+            let mut r = result("Creating", "Opp", 1, 0);
+            r.home_xg = Some(2.4);
+            r.away_xg = Some(0.5);
+            creating.push(r);
+        }
+        let m1 = FootballModel::fit(&lucky);
+        let m2 = FootballModel::fit(&creating);
+        assert!(m2.attack("Creating") > m1.attack("Lucky") + 0.3);
+        assert!(m2.defence_weakness("Creating") < m1.defence_weakness("Lucky"));
+    }
+
+    #[test]
+    fn rest_and_availability_adjust_lambdas() {
+        let ctx = MatchContext {
+            home_rest_days: Some(2.0),
+            away_rest_days: Some(8.0),
+            home_availability: 0.9,
+            away_availability: 1.0,
+            rest_coef: 0.01,
+        };
+        let (lh, la) = ctx.adjust(2.0, 1.0);
+        assert!((lh - 2.0 * 0.97 * 0.9).abs() < 1e-9);
+        assert!((la - 1.03).abs() < 1e-9);
+        assert_eq!(
+            date_to_days("2026-01-08").unwrap() - date_to_days("2026-01-01").unwrap(),
+            7
+        );
     }
 
     #[test]
