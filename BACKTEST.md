@@ -1,0 +1,76 @@
+# Real-data backtest: Premier League 2021-22 to 2026-27
+
+Run 2026-12-18. Data: football-data.co.uk Premier League files
+(`mmz4281/<season>/E0.csv`), 2,050 matches from 2021-08-13 to
+2026-12-14. Entry prices are the average bookmaker 1X2 odds (AvgH/D/A),
+closing prices are Bet365 closing (B365CH/D/A). Pinnacle columns stop
+partway through 2025-26, so they were not used. Raw data is not
+committed (`data/real/` is gitignored); download it from the source
+and convert to the CSV format in README.md to reproduce.
+
+Method, per the guide: walk-forward only, every match predicted from
+prior matches (section 16), overround removed before comparing
+(section 02), bets only where the edge gate passes (section 03),
+1 unit flat stakes for measurement, CLV against closing (section 09),
+tuning and holdout kept separate (sections 08 and 17).
+
+## Tuning period: 2021-22 to 2024-25 (1,420 predicted matches)
+
+60 variants were tried: blend weight {0, 0.25, 0.5, 0.75, 1.0} x
+model error {0.03, 0.05, 0.08} x strength decay {1.0, 0.999, 0.997,
+0.995}. That count matters (section 08): the best of 60 is expected to
+flatter itself.
+
+Findings:
+
+- The market beats the model on Brier at every blend weight.
+  Market fair Brier 0.5587. Pure model 0.5766 at best decay,
+  50% blend 0.5649, 25% blend 0.5611. Base rate 0.6436.
+- Strength decay helps at every blend: 0.997 beats no decay.
+  Old squads were polluting current strengths.
+- The original defaults (50% blend, no decay, 3c model error) took
+  377 gated bets at **-27.8% ROI**. Calibration showed why: in every
+  probability bin the model said more than happened (said 44%,
+  happened 30%; said 25%, happened 16%). Conditional on disagreeing
+  with the market, the model was usually the wrong one.
+- Losses were not concentrated: home, draw and away all lost, and
+  every odds bucket lost about 18%. This is overconfidence, not one
+  bad market.
+- The best ROI variant (50% blend, 5c model error, 0.995 decay) made
+  +1.6% over 108 bets. As the best of 60 trials, that is what noise
+  looks like until a holdout says otherwise.
+
+## Holdout: 2025-26 and 2026-27 to date (530 matches, looked at once)
+
+| Config | Brier | Market Brier | Bets | ROI | Avg CLV |
+|---|---|---|---|---|---|
+| Old defaults (0.5 / 0.03 / 1.0) | 0.6155 | 0.6149 | 129 | -4.6% | -0.003 |
+| Conservative (0.25 / 0.03 / 0.997) | 0.6122 | 0.6149 | 14 | +180% | -0.002 |
+| Best of grid (0.5 / 0.05 / 0.995) | 0.6118 | 0.6149 | 41 | +38% | -0.005 |
+| Strict (0.25 / 0.05 / 0.997) | 0.6122 | 0.6149 | 7 | +144% | +0.003 |
+
+The blended model edged past the market on Brier in the holdout,
+which did not happen in tuning. The betting ROIs are meaningless:
+7 to 41 bets at average odds above 5, so a couple of longshot wins
+swing everything, and CLV is negative for three of four configs.
+Section 07: a 3c edge needs about 1,200 trades to prove. Nobody here
+has that. Evidence level: profit at best, arguably still win rate.
+
+## What changed because of this
+
+- Default blend weight 0.5 -> **0.25**.
+- Default strength decay **0.997 per match** (was none).
+- Backtest CLI gained `--decay`, `--journal-out`, ROI, win rate,
+  average odds and a by-outcome split, so the next diagnosis is one
+  command instead of a script.
+
+## Verdict
+
+The model is a competent probability estimator, close to the market
+on Brier and far ahead of the base rate. It has **no proven betting
+edge** against average bookmaker odds, and the aggressive settings
+lose heavily. Paper trade at the conservative defaults, log every
+forecast, and let CLV over hundreds of bets decide. The obvious
+model upgrades, in order: xG instead of goals, lineups and injuries,
+rest days, and a proper Dixon-Coles fit by maximum likelihood instead
+of fixed rho.

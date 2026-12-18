@@ -2,7 +2,7 @@
 
 use edgewise::football::{blend_with_market, parse_results_csv, FootballModel};
 use edgewise::grade::Evidence;
-use edgewise::journal::{football_backtest, grade_journal, journal_from_csv};
+use edgewise::journal::{football_backtest_decay, grade_journal, journal_from_csv, journal_to_csv};
 use edgewise::market::{
     arbitrage_profit, decimal_odds_to_prob, fair_probabilities, fair_probabilities_power,
     overround, prob_to_decimal_odds, Quote, RiskConfig,
@@ -50,9 +50,9 @@ fn usage() {
          Commands:\n\
          \x20 demo\n\
          \x20 market   --asks 0.40,0.35,0.30 [--model 0.48,0.30,0.22] [--bankroll 1000]\n\
-         \x20 football --results data.csv --home Arsenal --away Chelsea [--odds 2.10,3.40,3.60] [--bankroll 1000] [--blend 0.5]\n\
+         \x20 football --results data.csv --home Arsenal --away Chelsea [--odds 2.10,3.40,3.60] [--bankroll 1000] [--blend 0.25]\n\
          \x20 live     --results data.csv --home Arsenal --away Chelsea --minute 60 --score 1-0 [--reds 0-1]\n\
-         \x20 backtest --results data.csv [--min-train 30] [--blend 0.5]\n\
+         \x20 backtest --results data.csv [--min-train 30] [--blend 0.25] [--decay 0.997] [--journal-out journal.csv]\n\
          \x20 btc      --spot 100100 --strike 100000 --vol 0.50 --minutes 5 [--ask 0.65]\n\
          \x20 grade    --journal journal.csv [--out-of-sample]\n\
          \x20 simulate --win-p 0.55 --price 0.50 --stake 0.02 --bets 500\n\n\
@@ -220,7 +220,7 @@ fn cmd_football(f: &HashMap<String, String>) {
     if odds.len() == 3 {
         let raw: Vec<f64> = odds.iter().map(|o| decimal_odds_to_prob(*o)).collect();
         let fair = fair_probabilities(&raw);
-        let blend_weight = num(f, "blend", 0.5);
+        let blend_weight = num(f, "blend", 0.25);
         let blended = blend_with_market(&markets.one_x_two(), &fair, blend_weight);
         println!(
             "Book overround {:+.1}c | market fair: {} / {} / {}",
@@ -297,12 +297,19 @@ fn cmd_live(f: &HashMap<String, String>) {
 fn cmd_backtest(f: &HashMap<String, String>) {
     let results = load_results(f);
     let risk = risk_from(f);
-    let report = football_backtest(
+    let report = football_backtest_decay(
         &results,
         num(f, "min-train", 30.0) as usize,
-        num(f, "blend", 0.5),
+        num(f, "blend", 0.25),
         &risk,
+        num(f, "decay", 0.997),
     );
+    if let Some(path) = f.get("journal-out") {
+        match std::fs::write(path, journal_to_csv(&report.journal)) {
+            Ok(()) => println!("Journal written to {path} ({} bets)", report.bets),
+            Err(e) => eprintln!("cannot write journal to {path}: {e}"),
+        }
+    }
     println!(
         "Walk-forward backtest: {} matches predicted from prior matches only",
         report.predicted
@@ -317,8 +324,17 @@ fn cmd_backtest(f: &HashMap<String, String>) {
         None => println!("Market fair Brier:  no odds columns in the data"),
     }
     println!(
-        "Gated bets taken: {} | profit staking 1 unit each: {:+.2} units",
-        report.bets, report.bet_profit_per_unit
+        "Gated bets taken: {} | profit staking 1 unit each: {:+.2} units | ROI {:+.1}% | win rate {} | avg odds {:.2}",
+        report.bets,
+        report.bet_profit_per_unit,
+        report.roi() * 100.0,
+        pct(report.bet_win_rate()),
+        report.avg_entry_odds()
+    );
+    let by = report.by_outcome();
+    println!(
+        "By outcome: home {} bets {:+.1}u | draw {} bets {:+.1}u | away {} bets {:+.1}u",
+        by[0].0, by[0].1, by[1].0, by[1].1, by[2].0, by[2].1
     );
     match report.avg_clv {
         Some(c) => println!("Average CLV: {:+.3}", c),

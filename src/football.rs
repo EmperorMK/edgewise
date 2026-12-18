@@ -44,6 +44,10 @@ pub struct FootballModel {
     /// Dixon-Coles rho. Negative values lift 0-0 and 1-1, as in real data.
     pub rho: f64,
     pub elo_home_advantage: f64,
+    /// Per-match decay on team goal counts. 1.0 never forgets; 0.997
+    /// halves the weight of a match after about 231 further matches,
+    /// so last season's squad stops dominating this season's strengths.
+    pub decay_per_match: f64,
 }
 
 impl Default for FootballModel {
@@ -57,6 +61,7 @@ impl Default for FootballModel {
             shrinkage_matches: 5.0,
             rho: -0.08,
             elo_home_advantage: 60.0,
+            decay_per_match: 0.997, // tuned on EPL 2021-25, see BACKTEST.md
         }
     }
 }
@@ -93,6 +98,13 @@ impl FootballModel {
 
     /// Walk-forward safe: call this only with matches already played.
     pub fn update(&mut self, r: &MatchResult) {
+        if self.decay_per_match < 1.0 {
+            for t in self.teams.values_mut() {
+                t.matches *= self.decay_per_match;
+                t.goals_for *= self.decay_per_match;
+                t.goals_against *= self.decay_per_match;
+            }
+        }
         // League base rates with a prior of 20 matches at the defaults,
         // so a handful of early results cannot swing them wildly.
         let prior = 20.0;
@@ -443,6 +455,24 @@ mod tests {
         let blended = blend_with_market(&[0.60, 0.25, 0.15], &[0.45, 0.28, 0.27], 0.5);
         assert!((blended[0] - 0.525).abs() < 1e-9);
         assert!((blended.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decay_forgets_old_strength() {
+        let mut results = Vec::new();
+        for _ in 0..20 {
+            results.push(result("Strong", "Weak", 3, 0));
+        }
+        for _ in 0..20 {
+            results.push(result("Strong", "Weak", 0, 1));
+        }
+        let mut decayed = FootballModel::default();
+        decayed.decay_per_match = 0.95;
+        for r in &results {
+            decayed.update(r);
+        }
+        let undecayed = FootballModel::fit(&results);
+        assert!(decayed.attack("Strong") < undecayed.attack("Strong"));
     }
 
     #[test]

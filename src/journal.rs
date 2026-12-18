@@ -255,13 +255,70 @@ pub struct BacktestReport {
     pub journal: Vec<JournalEntry>,
 }
 
+impl BacktestReport {
+    pub fn roi(&self) -> f64 {
+        if self.bets == 0 {
+            0.0
+        } else {
+            self.bet_profit_per_unit / self.bets as f64
+        }
+    }
+    pub fn bet_win_rate(&self) -> f64 {
+        if self.journal.is_empty() {
+            0.0
+        } else {
+            self.journal
+                .iter()
+                .filter(|e| e.resolved == Some(true))
+                .count() as f64
+                / self.journal.len() as f64
+        }
+    }
+    pub fn avg_entry_odds(&self) -> f64 {
+        if self.journal.is_empty() {
+            0.0
+        } else {
+            self.journal
+                .iter()
+                .map(|e| 1.0 / e.entry_price)
+                .sum::<f64>()
+                / self.journal.len() as f64
+        }
+    }
+    /// (bets, profit) split by home, draw, away.
+    pub fn by_outcome(&self) -> [(usize, f64); 3] {
+        let mut out = [(0usize, 0.0f64); 3];
+        for e in &self.journal {
+            let k = match e.outcome.as_str() {
+                "home" => 0,
+                "draw" => 1,
+                _ => 2,
+            };
+            out[k].0 += 1;
+            out[k].1 += e.profit().unwrap_or(0.0);
+        }
+        out
+    }
+}
+
 pub fn football_backtest(
     results: &[MatchResult],
     min_train: usize,
     blend_weight: f64,
     risk: &RiskConfig,
 ) -> BacktestReport {
+    football_backtest_decay(results, min_train, blend_weight, risk, 1.0)
+}
+
+pub fn football_backtest_decay(
+    results: &[MatchResult],
+    min_train: usize,
+    blend_weight: f64,
+    risk: &RiskConfig,
+    decay_per_match: f64,
+) -> BacktestReport {
     let mut model = FootballModel::default();
+    model.decay_per_match = decay_per_match;
     let mut base_counts = [0.0_f64; 3];
     let (mut model_brier, mut base_brier, mut market_brier) = (0.0, 0.0, 0.0);
     let mut market_n = 0usize;

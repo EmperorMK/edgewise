@@ -106,10 +106,11 @@ CLV t of 4.9, the BTC 74% and 9c edge, and the variance simulation
 - **Elo ratings** with home advantage and a goal-difference multiplier,
   as a second opinion.
 - **Blend toward the market.** Raw model probabilities are blended with
-  the bookmaker's fair probabilities (50/50 by default). The market is
-  a good first guess; a goals model that disagrees wildly with it is
-  usually the one that is wrong. Raise the model weight only with
-  out-of-sample evidence.
+  the bookmaker's fair probabilities (25% model by default). The market
+  is a good first guess; a goals model that disagrees wildly with it is
+  usually the one that is wrong. The EPL backtest in BACKTEST.md showed
+  50% was overconfident in every calibration bin. Raise the model
+  weight only with out-of-sample evidence.
 - **In-play:** remaining expected goals scale with time left, red cards
   adjust both rates. Those multipliers are approximations.
 - **Backtest is walk-forward:** every match is predicted from prior
@@ -122,7 +123,9 @@ CLV t of 4.9, the BTC 74% and 9c edge, and the variance simulation
   sample backtest shows the market ahead, and real markets are sharper
   than the synthetic one. The value here is discipline: fair prices,
   gated edges, fractional Kelly, and grading that cannot flatter you.
-- Strengths use goals only. No xG, lineups, injuries, rest days or
+- Strengths use goals only, decayed at 0.997 per match so old squads
+  fade. See BACKTEST.md for the real-data verdict: close to the market
+  on Brier, no proven betting edge. No xG, lineups, injuries, rest days or
   motivation. Those are the obvious next inputs, in that order.
 - One league at a time; strengths are not comparable across leagues.
 - Model error defaults to 3 points. If your true error is larger, the
