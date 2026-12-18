@@ -112,3 +112,42 @@ Tuning Brier (market 0.5587):
   unvalidated rather than fitted to nothing.
 - Betting ROIs remain small-sample noise in both directions. Still
   no proven edge; the model is closer to the market than it was.
+
+## Audit addendum (2026-12-18, two adversarial reviews)
+
+Two independent reviewers attacked this implementation against the
+guide's 17 principles. They were right on the points that matter, and
+the record is corrected here rather than quietly edited above:
+
+- The "holdout" 2025-27 was evaluated under four configurations in
+  round 1 and again for xG weights in round 2. It is validation
+  data, not a holdout. Any future claim needs a fresh untouched
+  period. The heading above saying "looked at once" was wrong.
+- Trial count: 60 grid variants plus per-season runs, entry-book
+  variants, holdout configs, and round 2 sweeps is 90+ trials. The
+  Bonferroni t bar at 90 trials is about 3.27. Nothing in this
+  report is near it.
+- "Model Brier" was blended Brier. Pure model Brier on tuning data
+  is 0.5712; blended 0.5599; market 0.5587. The model is not as
+  close to the market as the headline suggested.
+- The gate charged no spread in the football path. With the
+  overround-implied half-spread charged, tuning gated bets fall
+  from 27 to 8 and all 8 lost (-100% ROI, CLV vs fair close -0.5c,
+  t -0.92). Validation-period bets fall from 14 to 6 with CLV
+  -2.2c (t -2.88). The earlier positive ROIs were an artifact of a
+  gate with placeholder costs.
+- CLV is now measured against the fair closing probability with
+  overround removed, with t and n printed.
+- Entry prices are average-book odds: no single book offers them,
+  so even these numbers are an upper bound, not executable ROI.
+
+Fixes shipped with this addendum: evidence level is never hardcoded
+(default win-rate, profit requires profit, level 4 requires level 3
+and the Bonferroni bar), fees default nonzero outside bookmaker
+paths, spread charged from overround, CLI input validation, Kelly
+sized on model-error-shrunk probabilities, trial log appended by
+backtest and scan, strategy check wired with real thresholds, bias
+buckets and bootstrap and deflated Sharpe in grade output, scanner
+arb charged fees with depth and completeness gates, bias signals
+observe-only, walk-forward sorted with same-day batching, all
+forecasts journalable, not only bets taken.

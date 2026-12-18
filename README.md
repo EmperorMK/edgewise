@@ -95,7 +95,7 @@ Free historical results with odds are available from football-data.co.uk.
 The guide's worked numbers are pinned as unit tests: the overround
 table, the Kelly table, trades-needed table, Brier/log-loss table, the
 CLV t of 4.9, the BTC 74% and 9c edge, and the variance simulation
-(median 2.46x, 5th percentile 1.20x). `cargo test` runs 34 tests.
+(median 2.46x, 5th percentile 1.20x). `cargo test` runs 45 tests.
 
 ## The football model
 
@@ -164,7 +164,7 @@ cannot be re-fetched are counted as missing, never as zero.
 - Beating a bookmaker's closing line with a goals model is hard; the
   sample backtest shows the market ahead, and real markets are sharper
   than the synthetic one. The value here is discipline: fair prices,
-  gated edges, fractional Kelly, and grading that cannot flatter you.
+  gated edges, fractional Kelly, and grading that tries not to flatter you.
 - Strengths decay at 0.997 per match so old squads fade. See
   BACKTEST.md for the real-data verdict: close to the market on
   Brier, no proven betting edge. xG strengths, rest days and
@@ -188,6 +188,7 @@ src/football.rs  Elo, xG strengths, context, score matrix, live, CSV
 src/dixon_coles.rs  maximum-likelihood Dixon-Coles fit
 src/btc.rs       digital option
 src/trade.rs     decision engine, paper venue, Venue trait
+src/polymarket.rs  Polymarket paper scanner and signal grading
 src/journal.rs   forecast journal, strategy check, backtest
 src/main.rs      CLI
 ```

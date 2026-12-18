@@ -307,11 +307,34 @@ impl PolyMarket {
             neg_risk: v.get("negRisk").map(|x| x.as_bool()).unwrap_or(false),
             neg_risk_other: v.get("negRiskOther").map(|x| x.as_bool()).unwrap_or(false),
             closed: v.get("closed").map(|x| x.as_bool()).unwrap_or(false),
-            outcome_price: v
-                .get("outcomePrices")
-                .and_then(|x| x.as_str())
-                .and_then(|t| parse_json(t).ok())
-                .and_then(|a| a.as_arr().and_then(|v| v.first()).and_then(|x| x.as_f64())),
+            // YES payoff: find the Yes outcome by name, never assume
+            // it sits at index 0.
+            outcome_price: {
+                let outcomes = v
+                    .get("outcomes")
+                    .and_then(|x| x.as_str())
+                    .and_then(|t| parse_json(t).ok());
+                let prices = v
+                    .get("outcomePrices")
+                    .and_then(|x| x.as_str())
+                    .and_then(|t| parse_json(t).ok());
+                match (outcomes, prices) {
+                    (Some(o), Some(pr)) => {
+                        let yes_idx = o.as_arr().and_then(|arr| {
+                            arr.iter().position(|x| {
+                                x.as_str()
+                                    .map(|t| t.eq_ignore_ascii_case("yes"))
+                                    .unwrap_or(false)
+                            })
+                        });
+                        match (yes_idx, pr.as_arr()) {
+                            (Some(i), Some(arr)) => arr.get(i).and_then(|x| x.as_f64()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            },
             event_id: event
                 .and_then(|e| e.get("id"))
                 .and_then(|x| x.as_str())
@@ -412,6 +435,11 @@ pub struct ScanConfig {
     pub min_liquidity: f64,
     pub longshot_max: f64,
     pub favorite_min: f64,
+    /// Assumed taker fee per leg, charged against arb edge. Polymarket
+    /// fees vary by category; a flat conservative charge beats zero.
+    pub fee_per_leg: f64,
+    /// Thinnest leg must carry at least this liquidity to call it arb.
+    pub min_leg_liquidity: f64,
 }
 
 impl Default for ScanConfig {
@@ -422,6 +450,8 @@ impl Default for ScanConfig {
             min_liquidity: 1000.0,
             longshot_max: 0.05,
             favorite_min: 0.95,
+            fee_per_leg: 0.002,
+            min_leg_liquidity: 500.0,
         }
     }
 }
@@ -438,8 +468,16 @@ pub fn neg_risk_signals(
     if markets.len() < 3 {
         return out;
     }
+    // An incomplete leg set cannot lock anything; refuse to sum it.
+    if markets
+        .iter()
+        .any(|m| m.best_bid.is_none() || m.best_ask.is_none())
+    {
+        return out;
+    }
     let sum_ask: f64 = markets.iter().map(|m| m.best_ask.unwrap_or(1.0)).sum();
     let sum_bid: f64 = markets.iter().map(|m| m.best_bid.unwrap_or(0.0)).sum();
+    let fees = config.fee_per_leg * markets.len() as f64;
     let min_liquidity = markets
         .iter()
         .map(|m| m.liquidity)
@@ -449,7 +487,7 @@ pub fn neg_risk_signals(
         .any(|m| m.neg_risk_other || m.group_item.eq_ignore_ascii_case("other"));
     let end = markets.first().map(|m| m.end_date.as_str()).unwrap_or("");
 
-    if sum_bid > 1.0 + config.min_arb_edge {
+    if sum_bid - fees > 1.0 + config.min_arb_edge && min_liquidity >= config.min_leg_liquidity {
         out.push(Signal {
             kind: "neg_risk_arb",
             title: title.to_string(),
@@ -459,19 +497,20 @@ pub fn neg_risk_signals(
             entry_bid: Some(sum_bid),
             entry_ask: Some(sum_ask),
             entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
-            edge: sum_bid - 1.0,
+            edge: sum_bid - fees - 1.0,
             detail: format!(
-                "sell all {} YES legs: bids sum {:.3}, locks {:+.1}c per set before fees, thinnest leg liquidity ${:.0}, ends {}",
+                "sell all {} YES legs: bids sum {:.3}, locks {:+.1}c per set after assumed fees {:.1}c, thinnest leg liquidity ${:.0}, ends {} (annualize before comparing: capital locks until then)",
                 markets.len(),
                 sum_bid,
-                (sum_bid - 1.0) * 100.0,
+                (sum_bid - fees - 1.0) * 100.0,
+                fees * 100.0,
                 min_liquidity,
                 &end[..end.len().min(10)]
             ),
         });
     }
-    if sum_ask < 1.0 - config.min_arb_edge {
-        if has_other {
+    if sum_ask + fees < 1.0 - config.min_arb_edge {
+        if has_other && min_liquidity >= config.min_leg_liquidity {
             out.push(Signal {
                 kind: "neg_risk_arb",
                 title: title.to_string(),
@@ -481,17 +520,18 @@ pub fn neg_risk_signals(
                 entry_bid: Some(sum_bid),
                 entry_ask: Some(sum_ask),
                 entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
-                edge: 1.0 - sum_ask,
+                edge: 1.0 - sum_ask - fees,
                 detail: format!(
-                    "buy all {} YES legs incl Other: asks sum {:.3}, locks {:+.1}c per set before fees, thinnest leg liquidity ${:.0}, ends {}",
+                    "buy all {} YES legs incl Other: asks sum {:.3}, locks {:+.1}c per set after assumed fees {:.1}c, thinnest leg liquidity ${:.0}, ends {} (annualize before comparing)",
                     markets.len(),
                     sum_ask,
-                    (1.0 - sum_ask) * 100.0,
+                    (1.0 - sum_ask - fees) * 100.0,
+                    fees * 100.0,
                     min_liquidity,
                     &end[..end.len().min(10)]
                 ),
             });
-        } else {
+        } else if !has_other {
             out.push(Signal {
                 kind: "implied_residual",
                 title: title.to_string(),
@@ -533,7 +573,7 @@ pub fn market_signals(
                     "wide_spread",
                     m,
                     "observe",
-                    spread / 2.0,
+                    0.0, // half-spread is gross, not edge; adverse selection decides
                     format!(
                         "spread {:.1}c (bid {:.3} ask {:.3}), liquidity ${:.0}, 24h volume ${:.0}: market-making candidate, half-spread {:.1}c per fill before adverse selection",
                         spread * 100.0,
@@ -574,15 +614,15 @@ pub fn market_signals(
         }
         // A longshot signal is a paper sale of YES: it needs a bid to
         // sell into, not just a cheap ask.
-        if let (Some(ask), Some(_bid)) = (m.best_ask, m.best_bid) {
-            if ask <= config.longshot_max && ask > 0.0 {
+        if let (Some(ask), Some(bid)) = (m.best_ask, m.best_bid) {
+            if ask <= config.longshot_max && bid >= 0.01 {
                 out.push(Signal::market(
                     "longshot_bias",
                     m,
-                    "short_yes",
+                    "observe",
                     0.0,
                     format!(
-                        "YES ask {:.3}, liquidity ${:.0}, ends {}: longshot bucket, historically overpriced; candidate to sell YES only after bias is fitted on resolutions",
+                        "YES ask {:.3}, liquidity ${:.0}, ends {}: longshot bucket, historically overpriced; observe only until bias is fitted on resolutions and passes the gate",
                         ask,
                         m.liquidity,
                         &m.end_date[..m.end_date.len().min(10)]
@@ -591,15 +631,15 @@ pub fn market_signals(
         }
         // A favorite signal is a paper purchase of YES: it needs an
         // ask to buy at, not just a high bid.
-        if let (Some(bid), Some(_ask)) = (m.best_bid, m.best_ask) {
-            if bid >= config.favorite_min && bid < 1.0 {
+        if let (Some(bid), Some(ask)) = (m.best_bid, m.best_ask) {
+            if bid >= config.favorite_min && ask <= 0.99 {
                 out.push(Signal::market(
                     "favorite_bias",
                     m,
-                    "long_yes",
+                    "observe",
                     0.0,
                     format!(
-                        "YES bid {:.3}, liquidity ${:.0}, ends {}: heavy favorite bucket, historically underpriced; candidate only after bias is fitted on resolutions",
+                        "YES bid {:.3}, liquidity ${:.0}, ends {}: heavy favorite bucket, historically underpriced; observe only until bias is fitted on resolutions and passes the gate",
                         bid,
                         m.liquidity,
                         &m.end_date[..m.end_date.len().min(10)]
@@ -701,7 +741,10 @@ pub fn parse_signal_journal(text: &str) -> Result<Vec<JournalSignal>, String> {
 /// same market; grading every repeat would count one idea many times
 /// and flatter the t statistic.
 pub fn dedupe_journal(entries: Vec<JournalSignal>) -> Vec<JournalSignal> {
-    let mut seen: Vec<String> = Vec::new();
+    // First sighting per signal per 7-day window: hourly repeats are
+    // one idea, but the same market in a new regime months later is a
+    // new observation, not a duplicate to discard forever.
+    let mut seen: Vec<(String, u64)> = Vec::new();
     let mut out = Vec::new();
     for e in entries {
         let key = if e.direction.ends_with("_set") {
@@ -709,8 +752,11 @@ pub fn dedupe_journal(entries: Vec<JournalSignal>) -> Vec<JournalSignal> {
         } else {
             format!("{}|{}|{}", e.kind, e.slug, e.direction)
         };
-        if !seen.contains(&key) {
-            seen.push(key);
+        let duplicate = seen
+            .iter()
+            .any(|(k, t)| *k == key && e.timestamp.saturating_sub(*t) < 7 * 24 * 3600);
+        if !duplicate {
+            seen.push((key, e.timestamp));
             out.push(e);
         }
     }
@@ -934,17 +980,14 @@ mod tests {
         );
         let entries = dedupe_journal(parse_signal_journal(&csv).unwrap());
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].direction, "short_yes");
+        // Bias signals are observe-only until fitted: no direction is
+        // claimed, so grading counts them, never scores them.
+        assert_eq!(entries[0].direction, "observe");
         assert_eq!(entries[0].entry_bid, Some(0.02));
-
-        // Price fell to 0.01: selling YES at the 0.02 bid gained 1c.
         let mut reference = GradeReference::default();
         reference.slug_price.insert("long".into(), 0.01);
         let (graded, observe, missing) = grade_signals(&entries, &reference);
-        assert_eq!((graded.len(), observe, missing), (1, 0, 0));
-        assert!((graded[0].clv - 0.01).abs() < 1e-9);
-        let summary = grade_summary(&graded);
-        assert_eq!(summary[0].1, 1);
+        assert_eq!((graded.len(), observe, missing), (0, 1, 0));
 
         // Old-format journals are refused, not silently misgraded.
         assert!(parse_signal_journal("timestamp,kind,edge,slug,title,detail\n").is_err());

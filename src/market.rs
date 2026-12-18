@@ -10,6 +10,17 @@ pub struct Quote {
 }
 
 impl Quote {
+    /// Reject crossed or out-of-range quotes instead of clamping them
+    /// into looking tradeable.
+    pub fn try_new(bid: f64, ask: f64) -> Result<Self, String> {
+        if !(0.0..=1.0).contains(&bid) || !(0.0..=1.0).contains(&ask) {
+            return Err(format!("quote outside [0, 1]: bid {bid}, ask {ask}"));
+        }
+        if bid > ask {
+            return Err(format!("crossed book: bid {bid} above ask {ask}"));
+        }
+        Ok(Self { bid, ask })
+    }
     pub fn new(bid: f64, ask: f64) -> Self {
         Self {
             bid: bid.clamp(0.0, 1.0),
@@ -173,7 +184,11 @@ impl Default for RiskConfig {
             max_trade_frac: 0.05,
             max_theme_frac: 0.15,
             model_error: 0.03,
-            fee: 0.0,
+            // Conservative nonzero default: a gate that assumes free
+            // trading contradicts section 03. Venues with no explicit
+            // fee (bookmaker odds carry the margin in the price) set
+            // fee 0 explicitly and say why.
+            fee: 0.01,
             min_net_edge: 0.0,
         }
     }
@@ -188,8 +203,28 @@ impl RiskConfig {
         ask: f64,
         theme_exposure_frac: f64,
     ) -> f64 {
-        let full = kelly_yes(model_p, ask, self.fee);
-        let frac = (full * self.kelly_fraction)
+        self.stake_yes_evidence(
+            bankroll,
+            model_p,
+            ask,
+            theme_exposure_frac,
+            crate::grade::Evidence::WinRate,
+        )
+    }
+
+    /// One sizing rule everywhere: Kelly on the model-error-shrunk
+    /// probability, fractional, evidence-scaled, capped.
+    pub fn stake_yes_evidence(
+        &self,
+        bankroll: f64,
+        model_p: f64,
+        ask: f64,
+        theme_exposure_frac: f64,
+        evidence: crate::grade::Evidence,
+    ) -> f64 {
+        let shrunk = (model_p - self.model_error).max(0.0);
+        let full = kelly_yes(shrunk, ask, self.fee);
+        let frac = (full * self.kelly_fraction * evidence.size_multiplier())
             .min(self.max_trade_frac)
             .min((self.max_theme_frac - theme_exposure_frac).max(0.0));
         (bankroll * frac).max(0.0)
@@ -272,10 +307,11 @@ mod tests {
     #[test]
     fn fractional_kelly_caps() {
         let risk = RiskConfig::default();
-        // Full Kelly here is 50%; quarter Kelly is 12.5%, trade cap 5% wins.
-        assert!((risk.stake_yes(1000.0, 0.95, 0.90, 0.0) - 50.0).abs() < 1e-9);
+        // Shrunk p 0.96 vs cost 0.51: full Kelly about 92%, quarter
+        // Kelly x win-rate evidence 0.25 still exceeds the 5% trade cap.
+        assert!((risk.stake_yes(1000.0, 0.99, 0.50, 0.0) - 50.0).abs() < 1e-9);
         // Theme already at 14% of the 15% cap: only 1% of room left.
-        assert!((risk.stake_yes(1000.0, 0.95, 0.90, 0.14) - 10.0).abs() < 1e-9);
-        assert_eq!(risk.stake_yes(1000.0, 0.95, 0.90, 0.15), 0.0);
+        assert!((risk.stake_yes(1000.0, 0.99, 0.50, 0.14) - 10.0).abs() < 1e-9);
+        assert_eq!(risk.stake_yes(1000.0, 0.99, 0.50, 0.15), 0.0);
     }
 }

@@ -252,6 +252,17 @@ pub enum Evidence {
 }
 
 impl Evidence {
+    /// Parse a CLI evidence claim. Callers must only pass a level a
+    /// graded journal actually earned; the CLI default is WinRate.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "win-rate" | "winrate" | "1" => Some(Evidence::WinRate),
+            "profit" | "2" => Some(Evidence::Profit),
+            "edge" | "edge-over-price" | "3" => Some(Evidence::EdgeOverPrice),
+            "clv" | "clv-out-of-sample" | "4" => Some(Evidence::ClvOutOfSample),
+            _ => None,
+        }
+    }
     pub fn label(&self) -> &'static str {
         match self {
             Evidence::WinRate => "win rate (weakest: meaningless without the price)",
@@ -272,15 +283,25 @@ impl Evidence {
 }
 
 pub fn evidence_level(rows: &[Resolved], out_of_sample: bool) -> Evidence {
+    evidence_level_trials(rows, out_of_sample, 1)
+}
+
+/// Evidence level with multiple-testing discipline: the t bar is the
+/// stricter of 3 and the Bonferroni bar for `trials` recorded trials.
+/// Profit level requires actual profit after the prices paid; level 4
+/// requires level 3 underneath it, never a flag alone.
+pub fn evidence_level_trials(rows: &[Resolved], out_of_sample: bool, trials: usize) -> Evidence {
     let (_, t) = edge_over_price(rows);
+    let profit: f64 = rows.iter().map(|r| r.o() - r.market_price).sum();
     let clv_strong = clv(rows)
         .map(|(m, ct, n)| m > 0.0 && ct > 2.0 && n >= 30)
         .unwrap_or(false);
-    if clv_strong && out_of_sample {
+    let t_bar = 3.0f64.max(bonferroni_t(trials.max(1)));
+    if clv_strong && out_of_sample && t > t_bar && rows.len() >= 30 && profit > 0.0 {
         Evidence::ClvOutOfSample
-    } else if t > 3.0 && rows.len() >= 30 {
+    } else if t > t_bar && rows.len() >= 30 && profit > 0.0 {
         Evidence::EdgeOverPrice
-    } else if rows.len() >= 30 {
+    } else if rows.len() >= 30 && profit > 0.0 {
         Evidence::Profit
     } else {
         Evidence::WinRate
@@ -308,6 +329,19 @@ mod tests {
         assert!((log_loss(&[row(0.50, 0.5, false)]) - 0.693).abs() < 1e-3);
         assert!((brier(&[row(0.99, 0.99, false)]) - 0.98).abs() < 1e-2);
         assert!((log_loss(&[row(0.99, 0.99, false)]) - 4.605).abs() < 1e-3);
+    }
+
+    #[test]
+    fn losing_journal_earns_no_evidence() {
+        let rows: Vec<Resolved> = (0..40)
+            .map(|_| Resolved {
+                forecast: 0.5,
+                market_price: 0.5,
+                outcome: false,
+                closing_price: Some(0.5),
+            })
+            .collect();
+        assert_eq!(evidence_level(&rows, true), Evidence::WinRate);
     }
 
     #[test]

@@ -63,7 +63,11 @@ pub fn evaluate(
     let mut best: Option<Decision> = None;
     for (action, p, ask) in sides {
         let gate = trade_gate(p, ask, risk.fee, candidate.quote.spread(), risk.model_error);
-        let full_kelly = kelly_yes(p, ask, risk.fee);
+        // Size on the shrunk probability: the model error that the
+        // gate charges must also come out of Kelly, or sizing trusts
+        // exactly the overconfidence the gate exists to discount.
+        let shrunk_p = (p - risk.model_error).max(0.0);
+        let full_kelly = kelly_yes(shrunk_p, ask, risk.fee);
         let mut reasons = Vec::new();
         if !gate.passes {
             reasons.push(format!(
@@ -194,18 +198,32 @@ impl PaperVenue {
             / bankroll
     }
 
-    pub fn settle(&mut self, market_id: &str, bought_side_won: bool) -> f64 {
+    /// Settle by winning side, so opposite-side positions on the same
+    /// market settle opposite ways.
+    pub fn settle_side(&mut self, market_id: &str, winning_side: Action) -> f64 {
         let mut paid = 0.0;
         for p in self.positions.iter_mut() {
             if p.market_id == market_id && p.settled.is_none() {
-                p.settled = Some(bought_side_won);
-                if bought_side_won {
+                let won = p.side == winning_side;
+                p.settled = Some(won);
+                if won {
                     paid += p.shares;
                     self.cash += p.shares;
                 }
             }
         }
         paid
+    }
+
+    pub fn settle(&mut self, market_id: &str, bought_side_won: bool) -> f64 {
+        self.settle_side(
+            market_id,
+            if bought_side_won {
+                Action::BuyYes
+            } else {
+                Action::BuyNo
+            },
+        )
     }
 
     pub fn realized_profit(&self) -> f64 {
@@ -235,6 +253,14 @@ impl Venue for PaperVenue {
         }
         if decision.price <= 0.0 || decision.price >= 1.0 {
             return Err("price outside (0, 1)".into());
+        }
+        if decision.net_edge <= 0.0 {
+            return Err(
+                "decision does not clear the gate; venue refuses forged or stale decisions".into(),
+            );
+        }
+        if decision.model_p <= decision.price {
+            return Err("model probability does not beat price".into());
         }
         self.cash -= decision.stake;
         let id = format!("paper-{}", self.next_id);
@@ -280,8 +306,9 @@ mod tests {
             0.0,
         );
         assert_eq!(d.action, Action::BuyYes);
-        // Full Kelly 13.3%, quarter Kelly x 0.5 evidence = 1.67% of 1000.
-        assert!((d.stake - 16.67).abs() < 0.1, "stake={}", d.stake);
+        // Shrunk p 0.45, cost 0.41 with fee: full Kelly 6.8%,
+        // quarter Kelly x 0.5 evidence = 0.85% of 1000.
+        assert!((d.stake - 8.47).abs() < 0.1, "stake={}", d.stake);
     }
 
     #[test]

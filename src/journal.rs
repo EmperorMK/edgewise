@@ -5,8 +5,8 @@
 use crate::dixon_coles::{DcConfig, DcModel};
 use crate::football::{blend_with_market, date_to_days, FootballModel, MatchContext, MatchResult};
 use crate::grade::{
-    brier, brier_skill, calibration, clv, edge_over_price, evidence_level, log_loss, trades_needed,
-    Evidence, Resolved,
+    brier, brier_skill, calibration, clv, edge_over_price, evidence_level_trials, log_loss,
+    trades_needed, Evidence, Resolved,
 };
 use crate::market::{decimal_odds_to_prob, fair_probabilities, kelly_decimal_odds, RiskConfig};
 use std::collections::HashMap;
@@ -52,11 +52,12 @@ pub fn journal_to_csv(entries: &[JournalEntry]) -> String {
     let mut out = String::from(JOURNAL_HEADER);
     out.push('\n');
     for e in entries {
+        let clean = |t: &str| t.replace(',', ";").replace('\n', " ");
         out.push_str(&format!(
             "{},{},{},{:.6},{:.6},{},{:.2},{}\n",
-            e.market_id,
-            e.theme,
-            e.outcome,
+            clean(&e.market_id),
+            clean(&e.theme),
+            clean(&e.outcome),
             e.model_p,
             e.entry_price,
             e.closing_price
@@ -75,7 +76,12 @@ pub fn journal_to_csv(entries: &[JournalEntry]) -> String {
 
 pub fn journal_from_csv(text: &str) -> Result<Vec<JournalEntry>, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let _header = lines.next().ok_or("empty journal")?;
+    let header = lines.next().ok_or("empty journal")?;
+    if header.trim() != JOURNAL_HEADER {
+        return Err(format!(
+            "journal header must be {JOURNAL_HEADER}, got {header}"
+        ));
+    }
     let mut out = Vec::new();
     for (n, line) in lines.enumerate() {
         let f: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
@@ -97,7 +103,13 @@ pub fn journal_from_csv(text: &str) -> Result<Vec<JournalEntry>, String> {
             resolved: match f[7] {
                 "yes" | "true" | "1" => Some(true),
                 "no" | "false" | "0" => Some(false),
-                _ => None,
+                "" => None,
+                other => {
+                    return Err(format!(
+                        "journal line {}: resolved must be yes, no or empty, got {other}",
+                        n + 2
+                    ))
+                }
             },
         });
     }
@@ -122,6 +134,14 @@ pub struct GradeReport {
 }
 
 pub fn grade_journal(entries: &[JournalEntry], out_of_sample: bool) -> GradeReport {
+    grade_journal_trials(entries, out_of_sample, 1)
+}
+
+pub fn grade_journal_trials(
+    entries: &[JournalEntry],
+    out_of_sample: bool,
+    trials: usize,
+) -> GradeReport {
     let resolved: Vec<Resolved> = entries.iter().filter_map(|e| e.to_resolved()).collect();
     let (avg_edge, edge_t) = edge_over_price(&resolved);
     let clv_stats = clv(&resolved);
@@ -138,10 +158,27 @@ pub fn grade_journal(entries: &[JournalEntry], out_of_sample: bool) -> GradeRepo
         log_loss: log_loss(&resolved),
         avg_edge_over_price: avg_edge,
         edge_t,
-        trades_needed_for_this_edge: trades_needed(avg_edge, 0.45),
+        trades_needed_for_this_edge: {
+            // Per-trade sd measured from the journal, not assumed.
+            let diffs: Vec<f64> = resolved
+                .iter()
+                .map(|r| (if r.outcome { 1.0 } else { 0.0 }) - r.market_price)
+                .collect();
+            let mean = if diffs.is_empty() {
+                0.0
+            } else {
+                diffs.iter().sum::<f64>() / diffs.len() as f64
+            };
+            let sd = if diffs.len() > 1 {
+                (diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / diffs.len() as f64).sqrt()
+            } else {
+                0.45
+            };
+            trades_needed(avg_edge, sd.max(0.05))
+        },
         clv_avg: clv_stats.map(|(m, _, _)| m),
         clv_t: clv_stats.map(|(_, t, _)| t),
-        evidence: evidence_level(&resolved, out_of_sample),
+        evidence: evidence_level_trials(&resolved, out_of_sample, trials),
         calibration: calibration(&resolved, 10),
     }
 }
@@ -159,6 +196,29 @@ impl TrialLog {
         self.ideas_tested += 1;
         self.notes.push(idea.to_string());
     }
+    pub fn count(&self) -> usize {
+        self.ideas_tested
+    }
+    pub fn load(path: &str) -> Self {
+        let mut log = TrialLog::default();
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines().skip(1) {
+                if !line.trim().is_empty() {
+                    log.ideas_tested += 1;
+                    log.notes.push(line.to_string());
+                }
+            }
+        }
+        log
+    }
+    pub fn save(&self, path: &str) {
+        let mut out = String::from("trial\n");
+        for note in &self.notes {
+            out.push_str(&note.replace(',', ";"));
+            out.push('\n');
+        }
+        let _ = std::fs::write(path, out);
+    }
     /// The t bar your best result must clear after this many trials.
     pub fn required_t(&self) -> f64 {
         crate::grade::bonferroni_t(self.ideas_tested.max(1))
@@ -172,65 +232,76 @@ pub struct StrategyCheck {
     pub verdict: String,
 }
 
-pub fn strategy_check(
-    entries: &[JournalEntry],
-    trials: &TrialLog,
-    out_of_sample: bool,
-    max_drawdown_accepted: f64,
-    simulated_1_in_20_drawdown: f64,
-) -> StrategyCheck {
-    let report = grade_journal(entries, out_of_sample);
+pub fn strategy_check(entries: &[JournalEntry], trials: usize) -> StrategyCheck {
+    let report = grade_journal_trials(entries, false, trials);
     let mut checks = Vec::new();
 
     checks.push((
-        "1. Price and probability logged, edge after fees".to_string(),
-        report.settled > 0,
-        format!("{} settled forecasts in the journal", report.settled),
+        "1. Forecasts logged and settled in number".to_string(),
+        report.settled >= 30,
+        format!(
+            "{} settled forecasts; 30 is the floor for any claim",
+            report.settled
+        ),
     ));
     checks.push((
         "2. Forecasts graded: Brier skill above 0 vs the market".to_string(),
-        report.brier_skill_vs_market > 0.0,
+        report.brier_skill_vs_market > 0.0 && report.settled >= 30,
         format!(
             "Brier {:.4}, skill {:+.4}, log loss {:.4}",
             report.brier, report.brier_skill_vs_market, report.log_loss
         ),
     ));
-    let required_t = trials.required_t().max(3.0);
+    let required_t = crate::grade::bonferroni_t(trials.max(1)).max(3.0);
     checks.push((
-        "3. Edge over price proven: t clears the bar, enough trades".to_string(),
-        report.edge_t > required_t,
+        "3. Edge over price proven: t clears the Bonferroni bar".to_string(),
+        report.edge_t > required_t && report.profit > 0.0,
         format!(
             "avg edge {:+.3}, t {:.2}, bar {:.2} after {} trials; this edge needs about {:.0} trades, you have {}",
             report.avg_edge_over_price,
             report.edge_t,
             required_t,
-            trials.ideas_tested,
+            trials,
             report.trades_needed_for_this_edge,
             report.settled
         ),
     ));
-    let clv_ok = report.clv_avg.map(|c| c > 0.0).unwrap_or(false) && out_of_sample;
+    let clv_ok = report.clv_avg.map(|c| c > 0.0).unwrap_or(false)
+        && report.clv_t.map(|t| t > 2.0).unwrap_or(false)
+        && report.settled >= 30;
     checks.push((
-        "4. Positive CLV and a holdout you looked at once".to_string(),
+        "4. Positive CLV with t above 2 on 30+ trades".to_string(),
         clv_ok,
         match report.clv_avg {
-            Some(c) => format!(
-                "avg CLV {:+.3} (t {:.2}), out of sample: {}",
-                c,
-                report.clv_t.unwrap_or(0.0),
-                out_of_sample
-            ),
+            Some(c) => format!("avg CLV {:+.3} (t {:.2})", c, report.clv_t.unwrap_or(0.0)),
             None => "no closing prices logged yet".to_string(),
         },
     ));
+    // Check 5 from the journal itself: bootstrap the returns and look
+    // at the drawdown a 1-in-20 run suffers at 2% stakes.
+    let returns: Vec<f64> = entries.iter().filter_map(|e| e.profit()).collect();
+    let (dd_ok, dd_detail) = if returns.len() >= 30 {
+        let boot = crate::sim::bootstrap(&returns, 0.02, 1000, 42);
+        (
+            boot.p5 > 0.5,
+            format!(
+                "bootstrap at 2% stakes: median {:.2}x, 5th percentile {:.2}x, 1-in-20 drawdown {:.0}% over {} bets",
+                boot.median,
+                boot.p5,
+                boot.drawdown_1_in_20 * 100.0,
+                returns.len()
+            ),
+        )
+    } else {
+        (
+            false,
+            format!("only {} settled bets; variance unmeasured", returns.len()),
+        )
+    };
     checks.push((
-        "5. Sized at fractional Kelly, 1-in-20 drawdown acceptable".to_string(),
-        simulated_1_in_20_drawdown <= max_drawdown_accepted,
-        format!(
-            "simulated 1-in-20 drawdown {:.0}%, you accepted {:.0}%",
-            simulated_1_in_20_drawdown * 100.0,
-            max_drawdown_accepted * 100.0
-        ),
+        "5. Variance measured: bootstrap CI does not include ruinous loss".to_string(),
+        dd_ok,
+        dd_detail,
     ));
 
     let passed = checks.iter().filter(|(_, ok, _)| *ok).count();
@@ -248,13 +319,18 @@ pub fn strategy_check(
 #[derive(Debug, Clone)]
 pub struct BacktestReport {
     pub predicted: usize,
-    pub model_brier_1x2: f64, // multiclass: sum of squared errors, 0..2
+    pub model_brier_1x2: f64,      // blended probabilities, labelled as such
+    pub pure_model_brier_1x2: f64, // the model alone, no market in it
     pub base_rate_brier_1x2: f64,
     pub market_brier_1x2: Option<f64>,
     pub bets: usize,
     pub bet_profit_per_unit: f64, // total profit staking 1 unit per bet
-    pub avg_clv: Option<f64>,
+    pub avg_clv: Option<f64>,     // vs fair closing probability
+    pub clv_t: Option<f64>,
     pub journal: Vec<JournalEntry>,
+    /// Every forecast, not only bets taken, so grading is not
+    /// conditional on disagreeing with the market.
+    pub all_forecasts: Vec<JournalEntry>,
 }
 
 impl BacktestReport {
@@ -366,20 +442,42 @@ pub fn football_backtest_config(
     config: &BacktestConfig,
 ) -> BacktestReport {
     let blend_weight = config.blend_weight;
+    // Walk-forward is enforced, not assumed: sort by date, and predict
+    // every match on a date before any of that date's results update
+    // the model, so same-day leakage cannot happen.
+    let mut sorted: Vec<MatchResult> = results.to_vec();
+    sorted.sort_by(|a, b| a.date.cmp(&b.date));
+    let results = &sorted[..];
     let mut model = FootballModel::default();
     model.decay_per_match = config.decay_per_match;
     model.xg_weight = config.xg_weight;
     let mut dc_model: Option<DcModel> = None;
     let mut last_played: HashMap<String, i64> = HashMap::new();
     let mut base_counts = [0.0_f64; 3];
-    let (mut model_brier, mut base_brier, mut market_brier) = (0.0, 0.0, 0.0);
+    let (mut model_brier, mut pure_brier, mut base_brier, mut market_brier) = (0.0, 0.0, 0.0, 0.0);
     let mut market_n = 0usize;
     let mut predicted = 0usize;
     let mut journal = Vec::new();
+    let mut all_forecasts = Vec::new();
+    let mut pending_updates: Vec<MatchResult> = Vec::new();
+    let mut pending_base = [0.0_f64; 3];
+    let mut current_date = String::new();
+    let mut date_start_idx = 0usize;
     let mut bet_profit = 0.0;
     let mut clv_diffs = Vec::new();
 
     for (i, r) in results.iter().enumerate() {
+        if r.date != current_date {
+            for done in pending_updates.drain(..) {
+                model.update(&done);
+            }
+            for k in 0..3 {
+                base_counts[k] += pending_base[k];
+                pending_base[k] = 0.0;
+            }
+            current_date = r.date.clone();
+            date_start_idx = i;
+        }
         let actual = match r.home_goals.cmp(&r.away_goals) {
             std::cmp::Ordering::Greater => 0,
             std::cmp::Ordering::Equal => 1,
@@ -401,7 +499,7 @@ pub fn football_backtest_config(
                 FootballModelKind::Strengths => model.markets_context(&r.home, &r.away, &context),
                 FootballModelKind::DixonColes => {
                     if dc_model.is_none() || i % config.dc_refit_every.max(1) == 0 {
-                        dc_model = Some(DcModel::fit(&results[..i], &config.dc));
+                        dc_model = Some(DcModel::fit(&results[..date_start_idx], &config.dc));
                     }
                     dc_model
                         .as_ref()
@@ -437,7 +535,23 @@ pub fn football_backtest_config(
                     .sum::<f64>()
             };
             model_brier += sq(&probs);
+            pure_brier += sq(&raw);
             base_brier += sq(&base);
+            for k in 0..3 {
+                all_forecasts.push(JournalEntry {
+                    market_id: format!("{}-{}-{}", r.date, r.home, r.away),
+                    theme: format!("{} vs {}", r.home, r.away),
+                    outcome: ["home", "draw", "away"][k].to_string(),
+                    model_p: raw[k],
+                    entry_price: r
+                        .odds
+                        .map(|o| decimal_odds_to_prob(o[k]))
+                        .unwrap_or(probs[k]),
+                    closing_price: None,
+                    stake: 0.0,
+                    resolved: Some(k == actual),
+                });
+            }
             predicted += 1;
 
             if let Some(odds) = r.odds {
@@ -455,8 +569,16 @@ pub fn football_backtest_config(
                 let mut best: Option<(usize, f64)> = None;
                 for k in 0..3 {
                     let price = decimal_odds_to_prob(odds[k]);
-                    let gate =
-                        crate::market::trade_gate(probs[k], price, risk.fee, 0.0, risk.model_error);
+                    // Spread implied by the overround: half-spread is
+                    // price minus fair, charged by the gate.
+                    let spread = 2.0 * (price - fair[k]).max(0.0);
+                    let gate = crate::market::trade_gate(
+                        probs[k],
+                        price,
+                        risk.fee,
+                        spread,
+                        risk.model_error,
+                    );
                     if gate.passes
                         && kelly_decimal_odds(probs[k], odds[k]) > 0.0
                         && best.map(|(_, e)| gate.net_edge > e).unwrap_or(true)
@@ -467,7 +589,14 @@ pub fn football_backtest_config(
                 if let Some((k, _)) = best {
                     let won = k == actual;
                     bet_profit += if won { odds[k] - 1.0 } else { -1.0 };
-                    let closing_price = r.closing_odds.map(|co| decimal_odds_to_prob(co[k]));
+                    // CLV against the fair closing probability, with
+                    // overround removed from the close, so the null
+                    // is not biased by differing book margins.
+                    let closing_price = r.closing_odds.map(|co| {
+                        let raw_close: Vec<f64> =
+                            co.iter().map(|o| decimal_odds_to_prob(*o)).collect();
+                        fair_probabilities(&raw_close)[k]
+                    });
                     if let Some(cp) = closing_price {
                         clv_diffs.push(cp - decimal_odds_to_prob(odds[k]));
                     }
@@ -484,18 +613,31 @@ pub fn football_backtest_config(
                 }
             }
         }
-        base_counts[actual] += 1.0;
+        pending_base[actual] += 1.0;
         if let Some(today) = date_to_days(&r.date) {
             last_played.insert(r.home.clone(), today);
             last_played.insert(r.away.clone(), today);
         }
-        model.update(r);
+        pending_updates.push(r.clone());
     }
 
     let n = predicted.max(1) as f64;
+    let clv_t = if clv_diffs.len() > 1 {
+        let mean = clv_diffs.iter().sum::<f64>() / clv_diffs.len() as f64;
+        let var = clv_diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>()
+            / (clv_diffs.len() - 1) as f64;
+        if var > 0.0 {
+            Some(mean / (var.sqrt() / (clv_diffs.len() as f64).sqrt()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     BacktestReport {
         predicted,
         model_brier_1x2: model_brier / n,
+        pure_model_brier_1x2: pure_brier / n,
         base_rate_brier_1x2: base_brier / n,
         market_brier_1x2: if market_n > 0 {
             Some(market_brier / market_n as f64)
@@ -509,7 +651,9 @@ pub fn football_backtest_config(
         } else {
             Some(clv_diffs.iter().sum::<f64>() / clv_diffs.len() as f64)
         },
+        clv_t,
         journal,
+        all_forecasts,
     }
 }
 

@@ -88,8 +88,14 @@ impl MatchContext {
     /// Apply rest and availability to expected goals.
     pub fn adjust(&self, lambda_home: f64, lambda_away: f64) -> (f64, f64) {
         (
-            lambda_home * self.rest_factor(self.home_rest_days) * self.home_availability,
-            lambda_away * self.rest_factor(self.away_rest_days) * self.away_availability,
+            (lambda_home
+                * self.rest_factor(self.home_rest_days)
+                * self.home_availability.clamp(0.1, 1.5))
+            .max(0.01),
+            (lambda_away
+                * self.rest_factor(self.away_rest_days)
+                * self.away_availability.clamp(0.1, 1.5))
+            .max(0.01),
         )
     }
 }
@@ -443,7 +449,7 @@ fn markets_from_matrix(m: &[Vec<f64>], base_home: u32, base_away: u32) -> Footba
 /// Blend model probabilities toward the market's fair probabilities.
 /// The market is a good first guess (section 01); a raw goals model that
 /// disagrees wildly with it is usually the one that is wrong. `weight`
-/// is how much of your own model you keep, 0.5 is a sane start and it
+/// is how much of your own model you keep, 0.25 is the tuned default, see BACKTEST.md and it
 /// should only rise with out-of-sample evidence (section 17).
 pub fn blend_with_market(model: &[f64], market_fair: &[f64], weight: f64) -> Vec<f64> {
     let w = weight.clamp(0.0, 1.0);
@@ -487,29 +493,57 @@ pub fn parse_results_csv(text: &str) -> Result<Vec<MatchResult>, String> {
                 .parse::<u32>()
                 .map_err(|_| format!("line {}: bad goals value", n + 2))
         };
-        let parse_odds = |t: (Option<usize>, Option<usize>, Option<usize>)| match t {
-            (Some(a), Some(b), Some(c)) => {
-                let v = [get(a), get(b), get(c)];
-                let parsed: Vec<f64> = v.iter().filter_map(|s| s.parse().ok()).collect();
-                if parsed.len() == 3 && parsed.iter().all(|o| *o > 1.0) {
-                    Some([parsed[0], parsed[1], parsed[2]])
-                } else {
-                    None
+        // Malformed odds fail loudly; silently dropping them would
+        // change which matches get graded without anyone noticing.
+        let parse_odds =
+            |t: (Option<usize>, Option<usize>, Option<usize>)| -> Result<Option<[f64; 3]>, String> {
+                match t {
+                    (Some(a), Some(b), Some(c)) => {
+                        let v = [get(a), get(b), get(c)];
+                        if v.iter().all(|s| s.is_empty()) {
+                            return Ok(None);
+                        }
+                        let mut parsed = [0.0; 3];
+                        for (i, cell) in v.iter().enumerate() {
+                            parsed[i] = cell.parse::<f64>().map_err(|_| {
+                                format!("line {}: malformed odds value {cell}", n + 2)
+                            })?;
+                            if parsed[i] <= 1.0 {
+                                return Err(format!(
+                                    "line {}: decimal odds must exceed 1, got {}",
+                                    n + 2,
+                                    parsed[i]
+                                ));
+                            }
+                        }
+                        Ok(Some(parsed))
+                    }
+                    _ => Ok(None),
                 }
-            }
-            _ => None,
-        };
+            };
+        let date = get(i_date).to_string();
+        if date_to_days(&date).is_none() {
+            return Err(format!("line {}: bad date {date}, want YYYY-MM-DD", n + 2));
+        }
         out.push(MatchResult {
-            date: get(i_date).to_string(),
+            date,
             home: get(i_home).to_string(),
             away: get(i_away).to_string(),
             home_goals: parse_goals(i_hg)?,
             away_goals: parse_goals(i_ag)?,
-            odds: parse_odds(odds_idx),
-            closing_odds: parse_odds(closing_idx),
+            odds: parse_odds(odds_idx)?,
+            closing_odds: parse_odds(closing_idx)?,
             home_xg: xg_idx.0.and_then(|i| get(i).parse().ok()),
             away_xg: xg_idx.1.and_then(|i| get(i).parse().ok()),
         });
+    }
+    // Duplicates would double-count a match in training and grading.
+    let mut seen = std::collections::HashSet::new();
+    for r in &out {
+        let key = format!("{}|{}|{}", r.date, r.home, r.away);
+        if !seen.insert(key.clone()) {
+            return Err(format!("duplicate match in csv: {key}"));
+        }
     }
     Ok(out)
 }

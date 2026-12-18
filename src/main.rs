@@ -2,10 +2,10 @@
 
 use edgewise::dixon_coles::{DcConfig, DcModel};
 use edgewise::football::{blend_with_market, parse_results_csv, FootballModel, MatchContext};
-use edgewise::grade::Evidence;
+use edgewise::grade::{bonferroni_t, deflated_sharpe, favorite_longshot, Evidence};
 use edgewise::journal::{
-    football_backtest_config, grade_journal, journal_from_csv, journal_to_csv, BacktestConfig,
-    FootballModelKind,
+    football_backtest_config, grade_journal_trials, journal_from_csv, journal_to_csv,
+    strategy_check, BacktestConfig, FootballModelKind, TrialLog,
 };
 use edgewise::market::{
     arbitrage_profit, decimal_odds_to_prob, fair_probabilities, fair_probabilities_power,
@@ -16,7 +16,7 @@ use edgewise::polymarket::{
     parse_event_markets, parse_markets, parse_signal_journal, signals_to_csv, GradeReference,
     PolyMarket, ScanConfig, Signal,
 };
-use edgewise::trade::{evaluate, Action, Candidate};
+use edgewise::trade::{evaluate, rank_by_annualized, Action, Candidate};
 use std::collections::HashMap;
 use std::process::exit;
 
@@ -44,9 +44,133 @@ fn num(f: &HashMap<String, String>, key: &str, default: f64) -> f64 {
 }
 
 fn list(f: &HashMap<String, String>, key: &str) -> Vec<f64> {
-    f.get(key)
-        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
-        .unwrap_or_default()
+    match f.get(key) {
+        None => Vec::new(),
+        Some(v) => v
+            .split(',')
+            .map(|s| {
+                s.trim().parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("--{key} has a non-numeric entry: {s}");
+                    exit(2);
+                })
+            })
+            .collect(),
+    }
+}
+
+const KNOWN_FLAGS: &[&str] = &[
+    "asks",
+    "model",
+    "bankroll",
+    "kelly-fraction",
+    "max-trade",
+    "max-theme",
+    "model-error",
+    "fee",
+    "min-net-edge",
+    "spread",
+    "days",
+    "evidence",
+    "results",
+    "home",
+    "away",
+    "odds",
+    "blend",
+    "xg-weight",
+    "home-rest",
+    "away-rest",
+    "home-availability",
+    "away-availability",
+    "rest-coef",
+    "half-life",
+    "dc-xg-weight",
+    "dc-ridge",
+    "minute",
+    "score",
+    "reds",
+    "min-train",
+    "decay",
+    "journal-out",
+    "dc-refit",
+    "spot",
+    "strike",
+    "vol",
+    "minutes",
+    "ask",
+    "journal",
+    "out-of-sample",
+    "trials",
+    "win-p",
+    "price",
+    "stake",
+    "bets",
+    "paths",
+    "seed",
+    "limit",
+    "min-spread",
+    "min-liquidity",
+    "state",
+    "file",
+    "trial-log",
+    "forecasts-out",
+];
+
+fn validate_flags(f: &HashMap<String, String>) {
+    for key in f.keys() {
+        if !KNOWN_FLAGS.contains(&key.as_str()) {
+            eprintln!(
+                "unknown flag --{key}; refusing to guess (a typo here silently changes the gate)"
+            );
+            exit(2);
+        }
+    }
+    let range = |key: &str, lo: f64, hi: f64| {
+        if let Some(v) = f.get(key) {
+            match v.parse::<f64>() {
+                Ok(x) if (lo..=hi).contains(&x) => {}
+                _ => {
+                    eprintln!("--{key} must be a number in [{lo}, {hi}], got {v}");
+                    exit(2);
+                }
+            }
+        }
+    };
+    range("model-error", 0.0, 0.5);
+    range("fee", 0.0, 0.5);
+    range("kelly-fraction", 0.01, 1.0);
+    range("max-trade", 0.0, 1.0);
+    range("max-theme", 0.0, 1.0);
+    range("blend", 0.0, 1.0);
+    range("xg-weight", 0.0, 1.0);
+    range("dc-xg-weight", 0.0, 1.0);
+    range("spread", 0.0, 1.0);
+    range("home-availability", 0.1, 1.5);
+    range("away-availability", 0.1, 1.5);
+    range("rest-coef", -0.1, 0.1);
+    range("bankroll", 1.0, 1e12);
+    range("days", 0.01, 3650.0);
+}
+
+fn evidence_from(f: &HashMap<String, String>) -> Evidence {
+    match f.get("evidence") {
+        None => Evidence::WinRate,
+        Some(text) => Evidence::parse(text).unwrap_or_else(|| {
+            eprintln!("--evidence must be win-rate, profit, edge or clv; pass only a level a graded journal earned");
+            exit(2);
+        }),
+    }
+}
+
+/// Append this run to the trial log (section 08) and return the count.
+fn record_trial(f: &HashMap<String, String>, label: &str) -> usize {
+    let path = f
+        .get("trial-log")
+        .cloned()
+        .unwrap_or_else(|| "trials.csv".into());
+    let mut log = TrialLog::load(&path);
+    log.record(label);
+    log.save(&path);
+    log.count()
 }
 
 fn pct(p: f64) -> String {
@@ -69,9 +193,10 @@ fn usage() {
          \x20 grade    --journal journal.csv [--out-of-sample]\n\
          \x20 simulate --win-p 0.55 --price 0.50 --stake 0.02 --bets 500\n\
          \x20 scan     [--limit 500] [--journal signals.csv] [--state scan_state.csv]\n\
-         \x20 scan-grade --journal signals.csv\n\n\
+         \x20 scan-grade --journal signals.csv\n\
+         \x20 strategy-check --journal journal.csv [--trials N]\n\n\
          Shared risk flags: --kelly-fraction 0.25 --max-trade 0.05 --max-theme 0.15\n\
-         \x20 --model-error 0.03 --fee 0.0 --days 30"
+         \x20 --model-error 0.03 --fee 0.01 --days 30 --evidence win-rate"
     );
 }
 
@@ -130,19 +255,32 @@ fn cmd_market(f: &HashMap<String, String>) {
             pct(power[i])
         );
     }
-    if let Some(profit) = arbitrage_profit(&asks, num(f, "fee", 0.0)) {
+    if let Some(profit) = arbitrage_profit(&asks, num(f, "fee", 0.01)) {
         println!(
-            "Arbitrage: buying every YES locks in {:.1}c per set before depth checks.",
+            "Arbitrage: buying every YES locks in {:.1}c per set after the fee assumption, before depth checks.",
             profit * 100.0
         );
     }
     let model = list(f, "model");
-    if model.len() == asks.len() {
+    if model.len() == asks.len() && !model.is_empty() {
+        let sum: f64 = model.iter().sum();
+        if model.iter().any(|p| *p <= 0.0 || *p >= 1.0) || (sum - 1.0).abs() > 0.02 {
+            eprintln!(
+                "--model probabilities must each be in (0, 1) and sum to 1, got sum {sum:.3}"
+            );
+            exit(2);
+        }
         let bankroll = num(f, "bankroll", 1000.0);
         let risk = risk_from(f);
         let spread = num(f, "spread", 0.02);
-        println!("Decisions (bankroll {bankroll:.0}, evidence: profit level, paper):");
+        let evidence = evidence_from(f);
+        println!(
+            "Decisions (bankroll {bankroll:.0}, evidence assumed: {}, spread assumed {:.1}c unless you pass --spread from a real book, paper):",
+            evidence.label(),
+            spread * 100.0
+        );
         let mut theme_exposure = 0.0;
+        let mut decisions = Vec::new();
         for (i, (p, ask)) in model.iter().zip(asks.iter()).enumerate() {
             let candidate = Candidate {
                 market_id: format!("market-{}", i + 1),
@@ -153,15 +291,21 @@ fn cmd_market(f: &HashMap<String, String>) {
                 days_to_resolution: num(f, "days", 30.0),
                 allow_no: true,
             };
-            let d = evaluate(
-                &candidate,
-                bankroll,
-                &risk,
-                Evidence::Profit,
-                theme_exposure,
-            );
+            let d = evaluate(&candidate, bankroll, &risk, evidence, theme_exposure);
             theme_exposure += d.stake / bankroll;
-            print_decision(&format!("outcome {}", i + 1), &d);
+            decisions.push((i + 1, d));
+        }
+        let mut ranked: Vec<_> = decisions.iter().map(|(_, d)| d.clone()).collect();
+        rank_by_annualized(&mut ranked);
+        for (i, d) in &decisions {
+            print_decision(&format!("outcome {i}"), d);
+        }
+        if let Some(best) = ranked.iter().find(|d| d.action != Action::Pass) {
+            println!(
+                "Best by annualized return (section 13): {} at {:+.0}% capped display",
+                best.outcome,
+                (best.annualized * 100.0).min(999.0)
+            );
         }
     } else {
         println!("Add --model p1,p2,... with your probabilities to get gated decisions.");
@@ -287,9 +431,16 @@ fn cmd_football(f: &HashMap<String, String>) {
             pct(blended[2])
         );
         let bankroll = num(f, "bankroll", 1000.0);
-        let risk = risk_from(f);
+        let mut risk = risk_from(f);
+        if !f.contains_key("fee") {
+            risk.fee = 0.0; // bookmaker margin is already in the price
+        }
+        let evidence = evidence_from(f);
         let labels = ["home", "draw", "away"];
-        println!("Decisions (bankroll {bankroll:.0}, paper):");
+        println!(
+            "Decisions (bankroll {bankroll:.0}, evidence assumed: {}, paper):",
+            evidence.label()
+        );
         let mut theme_exposure = 0.0;
         for k in 0..3 {
             let price = raw[k];
@@ -298,17 +449,13 @@ fn cmd_football(f: &HashMap<String, String>) {
                 theme: format!("{home} vs {away}"),
                 outcome: labels[k].into(),
                 model_p: blended[k],
-                quote: Quote::new(price, price),
+                // Bid implied by the overround: fair is the mid, so
+                // half-spread is price minus fair. The gate charges it.
+                quote: Quote::new((2.0 * fair[k] - price).max(0.001), price),
                 days_to_resolution: num(f, "days", 3.0),
                 allow_no: false, // a bookmaker only lets you back an outcome
             };
-            let d = evaluate(
-                &candidate,
-                bankroll,
-                &risk,
-                Evidence::Profit,
-                theme_exposure,
-            );
+            let d = evaluate(&candidate, bankroll, &risk, evidence, theme_exposure);
             theme_exposure += d.stake / bankroll;
             print_decision(labels[k], &d);
         }
@@ -364,8 +511,18 @@ fn cmd_backtest(f: &HashMap<String, String>) {
         },
         dc_refit_every: num(f, "dc-refit", 100.0) as usize,
     };
+    let mut risk = risk;
+    if !f.contains_key("fee") {
+        risk.fee = 0.0; // margin is in the odds; spread charged via overround
+    }
+    let trials = record_trial(f, "backtest");
     let report =
         football_backtest_config(&results, num(f, "min-train", 30.0) as usize, &risk, &config);
+    println!(
+        "Trial {} recorded; Bonferroni t bar at this count: {:.2}",
+        trials,
+        bonferroni_t(trials)
+    );
     if let Some(path) = f.get("journal-out") {
         match std::fs::write(path, journal_to_csv(&report.journal)) {
             Ok(()) => println!("Journal written to {path} ({} bets)", report.bets),
@@ -377,8 +534,13 @@ fn cmd_backtest(f: &HashMap<String, String>) {
         report.predicted
     );
     println!(
-        "Model 1X2 Brier:    {:.4} (lower is better)",
-        report.model_brier_1x2
+        "Pure model Brier:   {:.4} (lower is better)",
+        report.pure_model_brier_1x2
+    );
+    println!(
+        "Blended Brier:      {:.4} ({}% model, rest market; not the model's own score)",
+        report.model_brier_1x2,
+        config.blend_weight * 100.0
     );
     println!("Base rate Brier:    {:.4}", report.base_rate_brier_1x2);
     match report.market_brier_1x2 {
@@ -398,9 +560,21 @@ fn cmd_backtest(f: &HashMap<String, String>) {
         "By outcome: home {} bets {:+.1}u | draw {} bets {:+.1}u | away {} bets {:+.1}u",
         by[0].0, by[0].1, by[1].0, by[1].1, by[2].0, by[2].1
     );
-    match report.avg_clv {
-        Some(c) => println!("Average CLV: {:+.3}", c),
-        None => println!("Average CLV: no closing odds in the data"),
+    match (report.avg_clv, report.clv_t) {
+        (Some(c), Some(t)) => println!(
+            "Average CLV vs fair close: {:+.3} (t {t:.2}, n {})",
+            c, report.bets
+        ),
+        _ => println!("Average CLV: no closing odds in the data"),
+    }
+    if let Some(path) = f.get("forecasts-out") {
+        match std::fs::write(path, journal_to_csv(&report.all_forecasts)) {
+            Ok(()) => println!(
+                "All forecasts journaled to {path} ({} rows)",
+                report.all_forecasts.len()
+            ),
+            Err(e) => eprintln!("cannot write forecasts to {path}: {e}"),
+        }
     }
     println!("Note: a short backtest is weak evidence. Section 07: a 3c edge needs about 1,200 trades to prove.");
 }
@@ -429,11 +603,16 @@ fn cmd_btc(f: &HashMap<String, String>) {
             days_to_resolution: num(f, "minutes", 5.0) / 1440.0,
             allow_no: true,
         };
+        println!(
+            "Spread assumed {:.1}c, evidence assumed: {}",
+            num(f, "spread", 0.02) * 100.0,
+            evidence_from(f).label()
+        );
         let d = evaluate(
             &candidate,
             num(f, "bankroll", 1000.0),
             &risk,
-            Evidence::Profit,
+            evidence_from(f),
             0.0,
         );
         print_decision("up", &d);
@@ -457,7 +636,15 @@ fn cmd_grade(f: &HashMap<String, String>) {
         eprintln!("bad journal: {e}");
         exit(2);
     });
-    let report = grade_journal(&entries, f.contains_key("out-of-sample"));
+    let trials = num(f, "trials", 1.0) as usize;
+    let report = grade_journal_trials(&entries, f.contains_key("out-of-sample"), trials);
+    if f.contains_key("out-of-sample") {
+        println!("Note: out-of-sample is your assertion; level 4 also requires t above the Bonferroni bar and positive CLV.");
+    }
+    println!(
+        "Trials counted: {trials}; Bonferroni t bar {:.2}",
+        bonferroni_t(trials.max(1))
+    );
     println!("Settled forecasts: {}", report.settled);
     println!(
         "Win rate {} (weakest evidence, meaningless without the price)",
@@ -477,6 +664,40 @@ fn cmd_grade(f: &HashMap<String, String>) {
         _ => println!("CLV: no closing prices logged"),
     }
     println!("Evidence level: {}", report.evidence.label());
+    // Section 06 buckets, 10 bootstrap, 08 deflated Sharpe: wired, not library-only.
+    let resolved: Vec<_> = entries.iter().filter_map(|e| e.to_resolved()).collect();
+    let edges = [0.0, 0.05, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 0.95, 1.01];
+    for bucket in favorite_longshot(&resolved, &edges) {
+        if bucket.count >= 5 {
+            println!(
+                "  price bucket {:.0}-{:.0}c: n={} mean price {} outcome minus price {:+.3} (95% CI half-width {:.3})",
+                bucket.lo * 100.0,
+                bucket.hi * 100.0,
+                bucket.count,
+                pct(bucket.mean_price),
+                bucket.mean_outcome_minus_price,
+                bucket.ci95_half_width
+            );
+        }
+    }
+    let returns: Vec<f64> = entries.iter().filter_map(|e| e.profit()).collect();
+    if returns.len() >= 10 {
+        let boot = edgewise::sim::bootstrap(&returns, 0.02, 2000, 42);
+        println!(
+            "Bootstrap at 2% stakes: median {:.2}x, 5th {:.2}x, median worst drawdown {:.0}%",
+            boot.median,
+            boot.p5,
+            boot.median_worst_drawdown * 100.0
+        );
+        let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+        let var = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / returns.len() as f64;
+        let sharpe = if var > 0.0 { mean / var.sqrt() } else { 0.0 };
+        println!(
+            "Sharpe per bet {:.3}; deflated for {trials} trials: {:.3} (probability the true Sharpe is positive)",
+            sharpe,
+            deflated_sharpe(sharpe, returns.len(), trials.max(1), 1.0 / (returns.len() as f64).sqrt(), 0.0, 3.0)
+        );
+    }
     for bin in &report.calibration {
         println!(
             "  calibration {:.0}-{:.0}%: n={} said {} happened {}",
@@ -553,6 +774,7 @@ fn main() {
         return;
     }
     let f = flags(&args[1..]);
+    validate_flags(&f);
     match args[0].as_str() {
         "demo" => cmd_demo(),
         "market" => cmd_market(&f),
@@ -563,6 +785,7 @@ fn main() {
         "grade" => cmd_grade(&f),
         "scan" => cmd_scan(&f),
         "scan-grade" => cmd_scan_grade(&f),
+        "strategy-check" => cmd_strategy_check(&f),
         "simulate" => cmd_simulate(&f),
         _ => usage(),
     }
@@ -638,7 +861,11 @@ fn cmd_scan(f: &HashMap<String, String>) {
             }
         }
     }
-    println!("Scanned {} markets (paper only, no orders)", markets.len());
+    let trials = record_trial(f, "scan");
+    println!(
+        "Scanned {} markets (paper only, no orders). Coverage: top by 24h volume, first 25 neg-risk events; the illiquid tail is not searched. Trial {trials} recorded.",
+        markets.len()
+    );
 
     let mut signals: Vec<Signal> = market_signals(&markets, &previous_mids, &config);
 
@@ -810,7 +1037,7 @@ fn cmd_scan_grade(f: &HashMap<String, String>) {
     let (graded, observe, missing) = grade_signals(&entries, &reference);
     for (kind, n, mean, t, positive, resolved) in grade_summary(&graded) {
         println!(
-            "{kind}: n={n} mean CLV {:+.2}c, t={t:.2}, {:.0}% positive, {resolved} resolved",
+            "{kind}: n={n} mean move vs entry {:+.2}c, t={t:.2}, {:.0}% positive, {resolved} resolved (unresolved rows are mark-to-market, not closing line value)",
             mean * 100.0,
             positive * 100.0
         );
@@ -819,7 +1046,37 @@ fn cmd_scan_grade(f: &HashMap<String, String>) {
         "graded {}, observe-only {observe}, could not re-fetch {missing} (counted, not zeroed)",
         graded.len()
     );
-    println!("Before fees. Entry spread is already charged, so grading minutes");
+    println!("Before fees. Only resolved rows are realised payoff; the rest is");
+    println!("mark-to-market at scan-grade time, not CLV. Entry spread is charged,");
     println!("after a scan mostly measures that spread. A t under about 3 is");
     println!("not evidence yet (guide sections 07-09).");
+}
+
+fn cmd_strategy_check(f: &HashMap<String, String>) {
+    let path = match f.get("journal") {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("needs --journal path/to/journal.csv");
+            exit(2);
+        }
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        eprintln!("cannot read {path}: {e}");
+        exit(2);
+    });
+    let entries = journal_from_csv(&text).unwrap_or_else(|e| {
+        eprintln!("bad journal: {e}");
+        exit(2);
+    });
+    let trials = num(f, "trials", 1.0) as usize;
+    let check = strategy_check(&entries, trials);
+    for (name, passed, detail) in &check.checks {
+        println!(
+            "[{}] {}: {}",
+            if *passed { "pass" } else { "FAIL" },
+            name,
+            detail
+        );
+    }
+    println!("Verdict: {}", check.verdict);
 }
