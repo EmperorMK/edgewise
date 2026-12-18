@@ -118,9 +118,13 @@ pub fn expected_return(model_p: f64, price: f64) -> f64 {
     (model_p - price) / price
 }
 
-/// The section 03 trade gate, applied conservatively exactly as written:
-/// trade only when the edge is larger than the fee plus half the spread
-/// plus your model error. If it is not, skip the trade.
+/// The section 03 trade gate. Convention, stated once: edge is
+/// measured against the ask, which already contains the spread, so
+/// costs are fee plus model error. The guide's half-spread term is
+/// the same charge expressed against the mid: p - mid - half_spread
+/// equals p - ask. Charging both double-counts the spread and
+/// selects only extreme disagreements. `spread` is accepted for
+/// reporting and must not be charged again here.
 #[derive(Debug, Clone, Copy)]
 pub struct Gate {
     pub raw_edge: f64,
@@ -131,7 +135,8 @@ pub struct Gate {
 
 pub fn trade_gate(model_p: f64, ask: f64, fee: f64, spread: f64, model_error: f64) -> Gate {
     let raw_edge = model_p - ask;
-    let costs = fee + spread / 2.0 + model_error;
+    let _ = spread; // already inside the ask, see convention above
+    let costs = fee + model_error;
     Gate {
         raw_edge,
         costs,

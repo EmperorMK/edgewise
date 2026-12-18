@@ -154,7 +154,7 @@ Signals journal to CSV with structured entry prices (bid, ask, mid;
 sums across legs for set signals) and the hypothesised direction.
 `edgewise scan-grade --journal signals.csv` re-fetches each market or
 event, drops repeat sightings of the same signal, and reports per-kind
-mean closing-line value with its t statistic, or realised payoff once
+mean move versus entry, mark-to-market until resolution, payoff after with its t statistic, or realised payoff once
 a market has resolved. Wide-spread and stale-book signals make no
 directional claim, so they are counted, not graded. Signals that
 cannot be re-fetched are counted as missing, never as zero.

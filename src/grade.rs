@@ -133,6 +133,10 @@ pub fn favorite_longshot(rows: &[Resolved], edges: &[f64]) -> Vec<BiasBucket> {
             continue;
         }
         let diffs: Vec<f64> = group.iter().map(|r| r.o() - r.market_price).collect();
+        // Binomial floor: near-boundary buckets have near-constant
+        // diffs, and observed variance alone claims false certainty.
+        let p_hat = group.iter().map(|r| r.o()).sum::<f64>() / group.len() as f64;
+        let binom_se = (p_hat * (1.0 - p_hat) / group.len() as f64).sqrt();
         let se = if group.len() > 1 {
             std_dev(&diffs) / (group.len() as f64).sqrt()
         } else {
@@ -144,7 +148,7 @@ pub fn favorite_longshot(rows: &[Resolved], edges: &[f64]) -> Vec<BiasBucket> {
             count: group.len(),
             mean_price: mean(&group.iter().map(|r| r.market_price).collect::<Vec<_>>()),
             mean_outcome_minus_price: mean(&diffs),
-            ci95_half_width: 1.96 * se,
+            ci95_half_width: (1.96 * se).max(1.96 * binom_se),
         });
     }
     out
@@ -156,10 +160,9 @@ pub fn t_stat(xs: &[f64]) -> f64 {
     if xs.len() < 2 {
         return 0.0;
     }
-    let sd = std_dev(xs);
-    if sd <= 0.0 {
-        return 0.0;
-    }
+    // Floor the sd: a constant series must not produce an infinite
+    // t, and zero variance reads as unmeasured, not proven.
+    let sd = std_dev(xs).max(0.01);
     mean(xs) / (sd / (xs.len() as f64).sqrt())
 }
 
@@ -291,8 +294,24 @@ pub fn evidence_level(rows: &[Resolved], out_of_sample: bool) -> Evidence {
 /// Profit level requires actual profit after the prices paid; level 4
 /// requires level 3 underneath it, never a flag alone.
 pub fn evidence_level_trials(rows: &[Resolved], out_of_sample: bool, trials: usize) -> Evidence {
-    let (_, t) = edge_over_price(rows);
+    // Per-share profit; journal grading passes stake-weighted money
+    // profit through evidence_level_money instead.
     let profit: f64 = rows.iter().map(|r| r.o() - r.market_price).sum();
+    evidence_level_money(rows, out_of_sample, trials, profit)
+}
+
+/// Evidence level where profit is stake-weighted money after fees,
+/// the same number the journal prints. A journal that lost money
+/// cannot earn profit, edge or CLV level however its per-share
+/// average looks.
+pub fn evidence_level_money(
+    rows: &[Resolved],
+    out_of_sample: bool,
+    trials: usize,
+    money_profit: f64,
+) -> Evidence {
+    let (_, t) = edge_over_price(rows);
+    let profit = money_profit;
     let clv_strong = clv(rows)
         .map(|(m, ct, n)| m > 0.0 && ct > 2.0 && n >= 30)
         .unwrap_or(false);

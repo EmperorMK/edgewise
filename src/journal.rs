@@ -5,7 +5,7 @@
 use crate::dixon_coles::{DcConfig, DcModel};
 use crate::football::{blend_with_market, date_to_days, FootballModel, MatchContext, MatchResult};
 use crate::grade::{
-    brier, brier_skill, calibration, clv, edge_over_price, evidence_level_trials, log_loss,
+    brier, brier_skill, calibration, clv, edge_over_price, evidence_level_money, log_loss,
     trades_needed, Evidence, Resolved,
 };
 use crate::market::{decimal_odds_to_prob, fair_probabilities, kelly_decimal_odds, RiskConfig};
@@ -22,6 +22,8 @@ pub struct JournalEntry {
     pub closing_price: Option<f64>,
     pub stake: f64,
     pub resolved: Option<bool>,
+    /// Fee per share paid on entry; profit is net of it.
+    pub fee: f64,
 }
 
 impl JournalEntry {
@@ -36,16 +38,31 @@ impl JournalEntry {
     /// Profit if settled: shares pay 1 each.
     pub fn profit(&self) -> Option<f64> {
         self.resolved.map(|won| {
-            if won && self.entry_price > 0.0 {
-                self.stake / self.entry_price - self.stake
+            let fees = if self.entry_price > 0.0 {
+                self.fee * self.stake / self.entry_price
             } else {
-                -self.stake
+                0.0
+            };
+            if won && self.entry_price > 0.0 {
+                self.stake / self.entry_price - self.stake - fees
+            } else {
+                -self.stake - fees
             }
         })
+    }
+    /// Profit per unit staked: the unit bootstrap and Sharpe expect.
+    pub fn return_per_unit(&self) -> Option<f64> {
+        if self.stake > 0.0 {
+            self.profit().map(|p| p / self.stake)
+        } else {
+            None
+        }
     }
 }
 
 pub const JOURNAL_HEADER: &str =
+    "market_id,theme,outcome,model_p,entry_price,closing_price,stake,resolved,fee";
+const JOURNAL_HEADER_OLD: &str =
     "market_id,theme,outcome,model_p,entry_price,closing_price,stake,resolved";
 
 pub fn journal_to_csv(entries: &[JournalEntry]) -> String {
@@ -54,7 +71,7 @@ pub fn journal_to_csv(entries: &[JournalEntry]) -> String {
     for e in entries {
         let clean = |t: &str| t.replace(',', ";").replace('\n', " ");
         out.push_str(&format!(
-            "{},{},{},{:.6},{:.6},{},{:.2},{}\n",
+            "{},{},{},{:.6},{:.6},{},{:.2},{},{:.4}\n",
             clean(&e.market_id),
             clean(&e.theme),
             clean(&e.outcome),
@@ -68,7 +85,8 @@ pub fn journal_to_csv(entries: &[JournalEntry]) -> String {
                 Some(true) => "yes",
                 Some(false) => "no",
                 None => "",
-            }
+            },
+            e.fee
         ));
     }
     out
@@ -77,7 +95,7 @@ pub fn journal_to_csv(entries: &[JournalEntry]) -> String {
 pub fn journal_from_csv(text: &str) -> Result<Vec<JournalEntry>, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().ok_or("empty journal")?;
-    if header.trim() != JOURNAL_HEADER {
+    if header.trim() != JOURNAL_HEADER && header.trim() != JOURNAL_HEADER_OLD {
         return Err(format!(
             "journal header must be {JOURNAL_HEADER}, got {header}"
         ));
@@ -92,14 +110,26 @@ pub fn journal_from_csv(text: &str) -> Result<Vec<JournalEntry>, String> {
             f[i].parse::<f64>()
                 .map_err(|_| format!("journal line {}: bad number", n + 2))
         };
+        let (model_p, entry_price, stake) = (num(3)?, num(4)?, num(6)?);
+        if !(0.0..=1.0).contains(&model_p) || !(0.0..=1.0).contains(&entry_price) || stake < 0.0 {
+            return Err(format!(
+                "journal line {}: model_p and entry_price must be in [0, 1], stake nonnegative",
+                n + 2
+            ));
+        }
         out.push(JournalEntry {
             market_id: f[0].to_string(),
             theme: f[1].to_string(),
             outcome: f[2].to_string(),
-            model_p: num(3)?,
-            entry_price: num(4)?,
+            model_p,
+            entry_price,
             closing_price: if f[5].is_empty() { None } else { Some(num(5)?) },
-            stake: num(6)?,
+            stake,
+            fee: if f.len() > 8 && !f[8].is_empty() {
+                num(8)?
+            } else {
+                0.0
+            },
             resolved: match f[7] {
                 "yes" | "true" | "1" => Some(true),
                 "no" | "false" | "0" => Some(false),
@@ -129,6 +159,7 @@ pub struct GradeReport {
     pub trades_needed_for_this_edge: f64,
     pub clv_avg: Option<f64>,
     pub clv_t: Option<f64>,
+    pub clv_n: usize,
     pub evidence: Evidence,
     pub calibration: Vec<crate::grade::CalibrationBin>,
 }
@@ -178,7 +209,13 @@ pub fn grade_journal_trials(
         },
         clv_avg: clv_stats.map(|(m, _, _)| m),
         clv_t: clv_stats.map(|(_, t, _)| t),
-        evidence: evidence_level_trials(&resolved, out_of_sample, trials),
+        clv_n: clv_stats.map(|(_, _, n)| n).unwrap_or(0),
+        evidence: evidence_level_money(
+            &resolved,
+            out_of_sample,
+            trials,
+            entries.iter().filter_map(|e| e.profit()).sum(),
+        ),
         calibration: calibration(&resolved, 10),
     }
 }
@@ -268,7 +305,7 @@ pub fn strategy_check(entries: &[JournalEntry], trials: usize) -> StrategyCheck 
     ));
     let clv_ok = report.clv_avg.map(|c| c > 0.0).unwrap_or(false)
         && report.clv_t.map(|t| t > 2.0).unwrap_or(false)
-        && report.settled >= 30;
+        && report.clv_n >= 30;
     checks.push((
         "4. Positive CLV with t above 2 on 30+ trades".to_string(),
         clv_ok,
@@ -279,13 +316,13 @@ pub fn strategy_check(entries: &[JournalEntry], trials: usize) -> StrategyCheck 
     ));
     // Check 5 from the journal itself: bootstrap the returns and look
     // at the drawdown a 1-in-20 run suffers at 2% stakes.
-    let returns: Vec<f64> = entries.iter().filter_map(|e| e.profit()).collect();
+    let returns: Vec<f64> = entries.iter().filter_map(|e| e.return_per_unit()).collect();
     let (dd_ok, dd_detail) = if returns.len() >= 30 {
         let boot = crate::sim::bootstrap(&returns, 0.02, 1000, 42);
         (
             boot.p5 > 0.5,
             format!(
-                "bootstrap at 2% stakes: median {:.2}x, 5th percentile {:.2}x, 1-in-20 drawdown {:.0}% over {} bets",
+                "bootstrap, equal 2% stakes: median {:.2}x, 5th percentile {:.2}x, 1-in-20 drawdown {:.0}% over {} bets",
                 boot.median,
                 boot.p5,
                 boot.drawdown_1_in_20 * 100.0,
@@ -305,9 +342,14 @@ pub fn strategy_check(entries: &[JournalEntry], trials: usize) -> StrategyCheck 
     ));
 
     let passed = checks.iter().filter(|(_, ok, _)| *ok).count();
-    let verdict = match passed {
-        5 => "all five checks pass: evidence is strong, sizing may rise one level".to_string(),
-        3..=4 => "promising but unproven: keep paper trading at fractional Kelly".to_string(),
+    // Promising requires skill and edge themselves to pass; headcount
+    // checks passing around failed core checks is not promising.
+    let core_ok = checks[1].1 && checks[2].1;
+    let verdict = match (passed, core_ok) {
+        (5, _) => "all five checks pass: evidence is strong, sizing may rise one level".to_string(),
+        (3..=4, true) => {
+            "promising but unproven: keep paper trading at fractional Kelly".to_string()
+        }
         _ => "evidence is weak: do not size up, move up one evidence level first".to_string(),
     };
     StrategyCheck { checks, verdict }
@@ -325,7 +367,8 @@ pub struct BacktestReport {
     pub market_brier_1x2: Option<f64>,
     pub bets: usize,
     pub bet_profit_per_unit: f64, // total profit staking 1 unit per bet
-    pub avg_clv: Option<f64>,     // vs fair closing probability
+    pub avg_clv: Option<f64>,
+    pub avg_clv_timing: Option<f64>,
     pub clv_t: Option<f64>,
     pub journal: Vec<JournalEntry>,
     /// Every forecast, not only bets taken, so grading is not
@@ -465,6 +508,7 @@ pub fn football_backtest_config(
     let mut date_start_idx = 0usize;
     let mut bet_profit = 0.0;
     let mut clv_diffs = Vec::new();
+    let mut clv_timing_diffs = Vec::new();
 
     for (i, r) in results.iter().enumerate() {
         if r.date != current_date {
@@ -545,11 +589,18 @@ pub fn football_backtest_config(
                     model_p: raw[k],
                     entry_price: r
                         .odds
-                        .map(|o| decimal_odds_to_prob(o[k]))
+                        .map(|o| {
+                            fair_probabilities(
+                                &o.iter()
+                                    .map(|x| decimal_odds_to_prob(*x))
+                                    .collect::<Vec<_>>(),
+                            )[k]
+                        })
                         .unwrap_or(probs[k]),
                     closing_price: None,
                     stake: 0.0,
                     resolved: Some(k == actual),
+                    fee: 0.0,
                 });
             }
             predicted += 1;
@@ -569,16 +620,13 @@ pub fn football_backtest_config(
                 let mut best: Option<(usize, f64)> = None;
                 for k in 0..3 {
                     let price = decimal_odds_to_prob(odds[k]);
-                    // Spread implied by the overround: half-spread is
-                    // price minus fair, charged by the gate.
-                    let spread = 2.0 * (price - fair[k]).max(0.0);
-                    let gate = crate::market::trade_gate(
-                        probs[k],
-                        price,
-                        risk.fee,
-                        spread,
-                        risk.model_error,
-                    );
+                    // Single-charge convention: edge is measured
+                    // against the ask, which already contains the
+                    // spread, so the gate charges fee + model error
+                    // only. Charging half-spread again double-counts.
+                    let _ = fair;
+                    let gate =
+                        crate::market::trade_gate(probs[k], price, risk.fee, 0.0, risk.model_error);
                     if gate.passes
                         && kelly_decimal_odds(probs[k], odds[k]) > 0.0
                         && best.map(|(_, e)| gate.net_edge > e).unwrap_or(true)
@@ -599,6 +647,13 @@ pub fn football_backtest_config(
                     });
                     if let Some(cp) = closing_price {
                         clv_diffs.push(cp - decimal_odds_to_prob(odds[k]));
+                        let fair_entry = fair_probabilities(
+                            &odds
+                                .iter()
+                                .map(|o| decimal_odds_to_prob(*o))
+                                .collect::<Vec<_>>(),
+                        )[k];
+                        clv_timing_diffs.push(cp - fair_entry);
                     }
                     journal.push(JournalEntry {
                         market_id: format!("{}-{}-{}", r.date, r.home, r.away),
@@ -609,6 +664,7 @@ pub fn football_backtest_config(
                         closing_price,
                         stake: 1.0,
                         resolved: Some(won),
+                        fee: risk.fee,
                     });
                 }
             }
@@ -651,6 +707,11 @@ pub fn football_backtest_config(
         } else {
             Some(clv_diffs.iter().sum::<f64>() / clv_diffs.len() as f64)
         },
+        avg_clv_timing: if clv_timing_diffs.is_empty() {
+            None
+        } else {
+            Some(clv_timing_diffs.iter().sum::<f64>() / clv_timing_diffs.len() as f64)
+        },
         clv_t,
         journal,
         all_forecasts,
@@ -674,6 +735,7 @@ mod tests {
                 closing_price: Some(0.55),
                 stake: 10.0,
                 resolved: Some(true),
+                fee: 0.0,
             },
             JournalEntry {
                 market_id: "m2".into(),
@@ -684,6 +746,7 @@ mod tests {
                 closing_price: Some(0.52),
                 stake: 10.0,
                 resolved: Some(false),
+                fee: 0.0,
             },
         ];
         let csv = journal_to_csv(&entries);

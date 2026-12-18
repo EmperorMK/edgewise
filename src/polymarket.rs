@@ -355,6 +355,23 @@ pub fn parse_markets(json_text: &str) -> Result<Vec<PolyMarket>, String> {
     Ok(arr.iter().filter_map(PolyMarket::from_json).collect())
 }
 
+/// Parse one neg-risk event object into all its markets, closed
+/// included, for resolution grading.
+pub fn parse_event_markets_all(json_text: &str) -> Result<(String, Vec<PolyMarket>), String> {
+    let value = parse_json(json_text)?;
+    let title = value
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    let markets = value
+        .get("markets")
+        .and_then(|m| m.as_arr())
+        .map(|arr| arr.iter().filter_map(PolyMarket::from_json).collect())
+        .unwrap_or_default();
+    Ok((title, markets))
+}
+
 /// Parse one neg-risk event object into its active markets.
 pub fn parse_event_markets(json_text: &str) -> Result<(String, Vec<PolyMarket>), String> {
     let value = parse_json(json_text)?;
@@ -486,6 +503,16 @@ pub fn neg_risk_signals(
         .iter()
         .any(|m| m.neg_risk_other || m.group_item.eq_ignore_ascii_case("other"));
     let end = markets.first().map(|m| m.end_date.as_str()).unwrap_or("");
+    let days_left = crate::football::date_to_days(&end[..end.len().min(10)])
+        .map(|d| {
+            let today = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| (t.as_secs() / 86400) as i64)
+                .unwrap_or(0);
+            (d - today).max(1) as f64
+        })
+        .unwrap_or(365.0);
+    let annualized = |edge: f64| ((1.0 + edge).powf(365.0 / days_left) - 1.0) * 100.0;
 
     if sum_bid - fees > 1.0 + config.min_arb_edge && min_liquidity >= config.min_leg_liquidity {
         out.push(Signal {
@@ -499,11 +526,13 @@ pub fn neg_risk_signals(
             entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
             edge: sum_bid - fees - 1.0,
             detail: format!(
-                "sell all {} YES legs: bids sum {:.3}, locks {:+.1}c per set after assumed fees {:.1}c, thinnest leg liquidity ${:.0}, ends {} (annualize before comparing: capital locks until then)",
+                "sell all {} YES legs: bids sum {:.3}, locks {:+.1}c per set after assumed fees {:.1}c, about {:+.1}% annualized over {:.0} days locked, thinnest leg liquidity ${:.0}, ends {}",
                 markets.len(),
                 sum_bid,
                 (sum_bid - fees - 1.0) * 100.0,
                 fees * 100.0,
+                annualized(sum_bid - fees - 1.0),
+                days_left,
                 min_liquidity,
                 &end[..end.len().min(10)]
             ),
@@ -522,11 +551,13 @@ pub fn neg_risk_signals(
                 entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
                 edge: 1.0 - sum_ask - fees,
                 detail: format!(
-                    "buy all {} YES legs incl Other: asks sum {:.3}, locks {:+.1}c per set after assumed fees {:.1}c, thinnest leg liquidity ${:.0}, ends {} (annualize before comparing)",
+                    "buy all {} YES legs incl Other: asks sum {:.3}, locks {:+.1}c per set after assumed fees {:.1}c, about {:+.1}% annualized over {:.0} days locked, thinnest leg liquidity ${:.0}, ends {}",
                     markets.len(),
                     sum_ask,
                     (1.0 - sum_ask - fees) * 100.0,
                     fees * 100.0,
+                    annualized(1.0 - sum_ask - fees),
+                    days_left,
                     min_liquidity,
                     &end[..end.len().min(10)]
                 ),
@@ -537,7 +568,7 @@ pub fn neg_risk_signals(
                 title: title.to_string(),
                 slug: markets[0].slug.clone(),
                 event_id: event_id.to_string(),
-                direction: "long_set",
+                direction: "observe",
                 entry_bid: Some(sum_bid),
                 entry_ask: Some(sum_ask),
                 entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
@@ -566,6 +597,11 @@ pub fn market_signals(
     for m in markets {
         if m.liquidity < config.min_liquidity {
             continue;
+        }
+        if let (Some(bid), Some(ask)) = (m.best_bid, m.best_ask) {
+            if bid > ask {
+                continue; // crossed book: data error, not a signal
+            }
         }
         if let Some(spread) = m.spread() {
             if spread >= config.min_spread && m.volume_24h > 100.0 {
@@ -770,6 +806,8 @@ pub struct GradeReference {
     pub slug_price: HashMap<String, f64>,
     pub slug_resolved: HashMap<String, bool>,
     pub event_mid_sum: HashMap<String, f64>,
+    /// Events where every leg is closed: set signals grade at payoff.
+    pub event_resolved: HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -807,14 +845,39 @@ pub fn grade_signals(
             // leg set sits above 1 by the total spread, so charging
             // entry bid/ask against it would report the spread, not
             // the move. A locked arb's payoff lands at resolution.
-            "long_set" => match (e.entry_mid, reference.event_mid_sum.get(&e.event_id)) {
-                (Some(mid), Some(now)) => Some(now - mid),
-                _ => None,
-            },
-            "short_set" => match (e.entry_mid, reference.event_mid_sum.get(&e.event_id)) {
-                (Some(mid), Some(now)) => Some(mid - now),
-                _ => None,
-            },
+            // Resolved sets grade at payoff: long set pays 1 against
+            // entry ask sum, short set keeps entry bid sum minus 1.
+            // Open sets grade mid-to-mid, labelled mark-to-market.
+            "long_set" => {
+                if reference
+                    .event_resolved
+                    .get(&e.event_id)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    e.entry_ask.map(|ask| 1.0 - ask)
+                } else {
+                    match (e.entry_mid, reference.event_mid_sum.get(&e.event_id)) {
+                        (Some(mid), Some(now)) => Some(now - mid),
+                        _ => None,
+                    }
+                }
+            }
+            "short_set" => {
+                if reference
+                    .event_resolved
+                    .get(&e.event_id)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    e.entry_bid.map(|bid| bid - 1.0)
+                } else {
+                    match (e.entry_mid, reference.event_mid_sum.get(&e.event_id)) {
+                        (Some(mid), Some(now)) => Some(mid - now),
+                        _ => None,
+                    }
+                }
+            }
             _ => {
                 observe += 1;
                 continue;

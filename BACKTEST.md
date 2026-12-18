@@ -151,3 +151,26 @@ buckets and bootstrap and deflated Sharpe in grade output, scanner
 arb charged fees with depth and completeness gates, bias signals
 observe-only, walk-forward sorted with same-day batching, all
 forecasts journalable, not only bets taken.
+
+## Round 3 addendum (2026-12-19)
+
+Round-2 re-audit found the awards layer still gameable and one
+regression. Fixed: evidence profit is stake-weighted money after
+fees (a journal losing 9,961 units had graded edge-over-price; it
+now grades win-rate), bootstrap and Sharpe take per-unit returns,
+evidence is earned from a graded journal via --evidence-journal
+(the assertable --evidence flag is gone), grade and strategy-check
+read the trial log, validation covers asks, odds, journal fields,
+dates and model names, scanner residual is observe-only, crossed
+books refused, arb annualized in the signal, resolved sets grade
+at payoff, one position per market.
+
+Gate convention corrected: edge against the ask already contains
+the spread, so charging half-spread again double-counted it and
+selected only extreme disagreements. The gate now charges fee plus
+model error against ask-edge, the same charge the guide expresses
+against the mid. Under the single-charge gate: tuning 27 bets,
++21.3% ROI, CLV cost-inclusive -0.8c (t -1.66), timing-only +0.2c;
+validation 14 bets, +120.9% ROI, CLV cost-inclusive -2.1c
+(t -4.20), timing-only -0.8c. Samples remain far below the roughly
+1,200 trades a 3c edge needs; verdict unchanged, no proven edge.

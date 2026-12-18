@@ -522,7 +522,14 @@ pub fn parse_results_csv(text: &str) -> Result<Vec<MatchResult>, String> {
                 }
             };
         let date = get(i_date).to_string();
-        if date_to_days(&date).is_none() {
+        let date_ok = date_to_days(&date).is_some() && {
+            let parts: Vec<i64> = date.split('-').filter_map(|x| x.parse().ok()).collect();
+            parts.len() == 3
+                && (1990..=2100).contains(&parts[0])
+                && (1..=12).contains(&parts[1])
+                && (1..=31).contains(&parts[2])
+        };
+        if !date_ok {
             return Err(format!("line {}: bad date {date}, want YYYY-MM-DD", n + 2));
         }
         out.push(MatchResult {
@@ -533,8 +540,26 @@ pub fn parse_results_csv(text: &str) -> Result<Vec<MatchResult>, String> {
             away_goals: parse_goals(i_ag)?,
             odds: parse_odds(odds_idx)?,
             closing_odds: parse_odds(closing_idx)?,
-            home_xg: xg_idx.0.and_then(|i| get(i).parse().ok()),
-            away_xg: xg_idx.1.and_then(|i| get(i).parse().ok()),
+            home_xg: match xg_idx.0 {
+                Some(i) if !get(i).is_empty() => Some(
+                    get(i)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| *v >= 0.0)
+                        .ok_or_else(|| format!("line {}: bad home_xg", n + 2))?,
+                ),
+                _ => None,
+            },
+            away_xg: match xg_idx.1 {
+                Some(i) if !get(i).is_empty() => Some(
+                    get(i)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| *v >= 0.0)
+                        .ok_or_else(|| format!("line {}: bad away_xg", n + 2))?,
+                ),
+                _ => None,
+            },
         });
     }
     // Duplicates would double-count a match in training and grading.

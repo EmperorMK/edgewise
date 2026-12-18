@@ -116,7 +116,7 @@ pub fn evaluate(
             net_edge: gate.net_edge,
             full_kelly,
             stake,
-            annualized: annualized_return(p, ask + risk.fee, candidate.days_to_resolution),
+            annualized: annualized_return(shrunk_p, ask + risk.fee, candidate.days_to_resolution),
             reasons,
         };
         let better = match &best {
@@ -132,7 +132,16 @@ pub fn evaluate(
 
 /// Rank passing decisions by annualized return (section 13), not raw edge.
 pub fn rank_by_annualized(decisions: &mut [Decision]) {
-    decisions.sort_by(|a, b| b.annualized.partial_cmp(&a.annualized).unwrap());
+    decisions.sort_by(|a, b| {
+        let rank = |d: &Decision| {
+            if d.action == Action::Pass {
+                f64::NEG_INFINITY
+            } else {
+                d.annualized
+            }
+        };
+        rank(b).partial_cmp(&rank(a)).unwrap()
+    });
 }
 
 /// A venue executes order intents. Implement this for a real exchange or
@@ -215,10 +224,10 @@ impl PaperVenue {
         paid
     }
 
-    pub fn settle(&mut self, market_id: &str, bought_side_won: bool) -> f64 {
+    pub fn settle_yes(&mut self, market_id: &str, yes_won: bool) -> f64 {
         self.settle_side(
             market_id,
-            if bought_side_won {
+            if yes_won {
                 Action::BuyYes
             } else {
                 Action::BuyNo
@@ -356,7 +365,7 @@ mod tests {
         assert_eq!(id, "paper-1");
         assert!((venue.balance() - (1000.0 - d.stake)).abs() < 1e-9);
         assert!(venue.theme_exposure_frac("test", 1000.0) > 0.0);
-        venue.settle("m1", true);
+        venue.settle_yes("m1", true);
         assert!(venue.realized_profit() > 0.0);
         assert!(venue.balance() > 1000.0);
         // A pass cannot be placed.
