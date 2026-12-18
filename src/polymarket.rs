@@ -251,6 +251,10 @@ pub struct PolyMarket {
     pub end_date: String,
     pub neg_risk: bool,
     pub neg_risk_other: bool,
+    pub closed: bool,
+    /// First outcome's price from `outcomePrices`; only a resolution
+    /// payoff when `closed` is true.
+    pub outcome_price: Option<f64>,
     pub event_id: String,
     pub event_title: String,
 }
@@ -302,6 +306,12 @@ impl PolyMarket {
                 .to_string(),
             neg_risk: v.get("negRisk").map(|x| x.as_bool()).unwrap_or(false),
             neg_risk_other: v.get("negRiskOther").map(|x| x.as_bool()).unwrap_or(false),
+            closed: v.get("closed").map(|x| x.as_bool()).unwrap_or(false),
+            outcome_price: v
+                .get("outcomePrices")
+                .and_then(|x| x.as_str())
+                .and_then(|t| parse_json(t).ok())
+                .and_then(|a| a.as_arr().and_then(|v| v.first()).and_then(|x| x.as_f64())),
             event_id: event
                 .and_then(|e| e.get("id"))
                 .and_then(|x| x.as_str())
@@ -353,10 +363,46 @@ pub struct Signal {
     pub kind: &'static str,
     pub title: String,
     pub slug: String,
+    /// Neg-risk event id for set signals, empty for single markets.
+    /// Without it a set signal cannot be re-fetched and graded.
+    pub event_id: String,
+    /// Hypothesised paper direction: `long_yes`, `short_yes`,
+    /// `long_set`, `short_set`, or `observe` when the signal makes
+    /// no directional claim (wide spread, stale book).
+    pub direction: &'static str,
+    /// Entry prices at signal time. For set signals these are sums
+    /// across every leg. A journal without them cannot be graded:
+    /// the detail string is for humans, not for CLV.
+    pub entry_bid: Option<f64>,
+    pub entry_ask: Option<f64>,
+    pub entry_mid: Option<f64>,
     /// Estimated edge per unit, before fees unless stated. For bias
     /// candidates this is 0: unmeasured until fitted on resolutions.
     pub edge: f64,
     pub detail: String,
+}
+
+impl Signal {
+    fn market(
+        kind: &'static str,
+        m: &PolyMarket,
+        direction: &'static str,
+        edge: f64,
+        detail: String,
+    ) -> Self {
+        Self {
+            kind,
+            title: m.question.clone(),
+            slug: m.slug.clone(),
+            event_id: m.event_id.clone(),
+            direction,
+            entry_bid: m.best_bid,
+            entry_ask: m.best_ask,
+            entry_mid: m.mid(),
+            edge,
+            detail,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -382,7 +428,12 @@ impl Default for ScanConfig {
 
 /// Neg-risk event analysis. `markets` must be the event's full active
 /// leg set, or the sums mean nothing.
-pub fn neg_risk_signals(title: &str, markets: &[PolyMarket], config: &ScanConfig) -> Vec<Signal> {
+pub fn neg_risk_signals(
+    title: &str,
+    event_id: &str,
+    markets: &[PolyMarket],
+    config: &ScanConfig,
+) -> Vec<Signal> {
     let mut out = Vec::new();
     if markets.len() < 3 {
         return out;
@@ -403,6 +454,11 @@ pub fn neg_risk_signals(title: &str, markets: &[PolyMarket], config: &ScanConfig
             kind: "neg_risk_arb",
             title: title.to_string(),
             slug: markets[0].slug.clone(),
+            event_id: event_id.to_string(),
+            direction: "short_set",
+            entry_bid: Some(sum_bid),
+            entry_ask: Some(sum_ask),
+            entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
             edge: sum_bid - 1.0,
             detail: format!(
                 "sell all {} YES legs: bids sum {:.3}, locks {:+.1}c per set before fees, thinnest leg liquidity ${:.0}, ends {}",
@@ -420,6 +476,11 @@ pub fn neg_risk_signals(title: &str, markets: &[PolyMarket], config: &ScanConfig
                 kind: "neg_risk_arb",
                 title: title.to_string(),
                 slug: markets[0].slug.clone(),
+                event_id: event_id.to_string(),
+                direction: "long_set",
+                entry_bid: Some(sum_bid),
+                entry_ask: Some(sum_ask),
+                entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
                 edge: 1.0 - sum_ask,
                 detail: format!(
                     "buy all {} YES legs incl Other: asks sum {:.3}, locks {:+.1}c per set before fees, thinnest leg liquidity ${:.0}, ends {}",
@@ -435,6 +496,11 @@ pub fn neg_risk_signals(title: &str, markets: &[PolyMarket], config: &ScanConfig
                 kind: "implied_residual",
                 title: title.to_string(),
                 slug: markets[0].slug.clone(),
+                event_id: event_id.to_string(),
+                direction: "long_set",
+                entry_bid: Some(sum_bid),
+                entry_ask: Some(sum_ask),
+                entry_mid: Some(markets.iter().filter_map(|m| m.mid()).sum()),
                 edge: 0.0,
                 detail: format!(
                     "{} legs, asks sum {:.3} with no Other outcome: market prices an unlisted winner at {:.1}c. Not arbitrage; a view that the field is complete would be the trade, ends {}",
@@ -463,12 +529,12 @@ pub fn market_signals(
         }
         if let Some(spread) = m.spread() {
             if spread >= config.min_spread && m.volume_24h > 100.0 {
-                out.push(Signal {
-                    kind: "wide_spread",
-                    title: m.question.clone(),
-                    slug: m.slug.clone(),
-                    edge: spread / 2.0,
-                    detail: format!(
+                out.push(Signal::market(
+                    "wide_spread",
+                    m,
+                    "observe",
+                    spread / 2.0,
+                    format!(
                         "spread {:.1}c (bid {:.3} ask {:.3}), liquidity ${:.0}, 24h volume ${:.0}: market-making candidate, half-spread {:.1}c per fill before adverse selection",
                         spread * 100.0,
                         m.best_bid.unwrap_or(0.0),
@@ -476,68 +542,68 @@ pub fn market_signals(
                         m.liquidity,
                         m.volume_24h,
                         spread * 50.0
-                    ),
-                });
+                    )));
             }
         }
         if let (Some(last), Some(bid), Some(ask)) = (m.last_trade, m.best_bid, m.best_ask) {
             if last < bid - 0.02 || last > ask + 0.02 {
-                out.push(Signal {
-                    kind: "stale_book",
-                    title: m.question.clone(),
-                    slug: m.slug.clone(),
-                    edge: 0.0,
-                    detail: format!(
+                out.push(Signal::market(
+                    "stale_book",
+                    m,
+                    "observe",
+                    0.0,
+                    format!(
                         "last trade {:.3} sits outside the book [{:.3}, {:.3}]: book moved without trading, or the print is stale",
                         last, bid, ask
-                    ),
-                });
+                    )));
             }
         }
         if let (Some(mid), Some(prev)) = (m.mid(), previous_mids.get(&m.slug)) {
             if (mid - prev).abs() < 1e-9 && m.volume_24h > 5000.0 {
-                out.push(Signal {
-                    kind: "stale_book",
-                    title: m.question.clone(),
-                    slug: m.slug.clone(),
-                    edge: 0.0,
-                    detail: format!(
+                out.push(Signal::market(
+                    "stale_book",
+                    m,
+                    "observe",
+                    0.0,
+                    format!(
                         "mid unchanged at {:.3} since last scan despite ${:.0} 24h volume",
                         mid, m.volume_24h
                     ),
-                });
+                ));
             }
         }
-        if let Some(ask) = m.best_ask {
+        // A longshot signal is a paper sale of YES: it needs a bid to
+        // sell into, not just a cheap ask.
+        if let (Some(ask), Some(_bid)) = (m.best_ask, m.best_bid) {
             if ask <= config.longshot_max && ask > 0.0 {
-                out.push(Signal {
-                    kind: "longshot_bias",
-                    title: m.question.clone(),
-                    slug: m.slug.clone(),
-                    edge: 0.0,
-                    detail: format!(
-                        "YES ask {:.3}, liquidity ${:.0}, ends {}: longshot bucket, historically overpriced; candidate to sell NO-side only after bias is fitted on resolutions",
+                out.push(Signal::market(
+                    "longshot_bias",
+                    m,
+                    "short_yes",
+                    0.0,
+                    format!(
+                        "YES ask {:.3}, liquidity ${:.0}, ends {}: longshot bucket, historically overpriced; candidate to sell YES only after bias is fitted on resolutions",
                         ask,
                         m.liquidity,
                         &m.end_date[..m.end_date.len().min(10)]
-                    ),
-                });
+                    )));
             }
         }
-        if let Some(bid) = m.best_bid {
+        // A favorite signal is a paper purchase of YES: it needs an
+        // ask to buy at, not just a high bid.
+        if let (Some(bid), Some(_ask)) = (m.best_bid, m.best_ask) {
             if bid >= config.favorite_min && bid < 1.0 {
-                out.push(Signal {
-                    kind: "favorite_bias",
-                    title: m.question.clone(),
-                    slug: m.slug.clone(),
-                    edge: 0.0,
-                    detail: format!(
+                out.push(Signal::market(
+                    "favorite_bias",
+                    m,
+                    "long_yes",
+                    0.0,
+                    format!(
                         "YES bid {:.3}, liquidity ${:.0}, ends {}: heavy favorite bucket, historically underpriced; candidate only after bias is fitted on resolutions",
                         bid,
                         m.liquidity,
                         &m.end_date[..m.end_date.len().min(10)]
-                    ),
-                });
+                    )));
             }
         }
     }
@@ -557,20 +623,212 @@ pub fn fetch(url: &str) -> Result<String, String> {
 }
 
 pub fn signals_to_csv(signals: &[Signal], timestamp: &str) -> String {
-    let mut out = String::from("timestamp,kind,edge,slug,title,detail\n");
+    let mut out = String::from(
+        "timestamp,kind,edge,slug,event_id,direction,entry_bid,entry_ask,entry_mid,title,detail\n",
+    );
+    let price = |v: Option<f64>| v.map(|x| format!("{x:.4}")).unwrap_or_default();
     for s in signals {
         let clean = |t: &str| t.replace(',', ";").replace('\n', " ");
         out.push_str(&format!(
-            "{},{},{:.4},{},{},{}\n",
+            "{},{},{:.4},{},{},{},{},{},{},{},{}\n",
             timestamp,
             s.kind,
             s.edge,
             s.slug,
+            s.event_id,
+            s.direction,
+            price(s.entry_bid),
+            price(s.entry_ask),
+            price(s.entry_mid),
             clean(&s.title),
             clean(&s.detail)
         ));
     }
     out
+}
+
+/// One journaled signal, read back for grading. Title and detail are
+/// dropped: grading uses only the structured entry prices.
+#[derive(Debug, Clone)]
+pub struct JournalSignal {
+    pub timestamp: u64,
+    pub kind: String,
+    pub edge: f64,
+    pub slug: String,
+    pub event_id: String,
+    pub direction: String,
+    pub entry_bid: Option<f64>,
+    pub entry_ask: Option<f64>,
+    pub entry_mid: Option<f64>,
+}
+
+pub fn parse_signal_journal(text: &str) -> Result<Vec<JournalSignal>, String> {
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("empty journal")?;
+    if !header.starts_with("timestamp,kind,edge,slug,event_id,direction,entry_bid") {
+        return Err(
+            "journal has no structured entry prices (pre-grading format); \
+             it cannot be CLV-graded, start a fresh journal"
+                .into(),
+        );
+    }
+    let num = |t: &str| t.parse::<f64>().ok();
+    let mut out = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split(',').collect();
+        if f.len() < 9 {
+            continue;
+        }
+        out.push(JournalSignal {
+            timestamp: f[0].parse().unwrap_or(0),
+            kind: f[1].to_string(),
+            edge: num(f[2]).unwrap_or(0.0),
+            slug: f[3].to_string(),
+            event_id: f[4].to_string(),
+            direction: f[5].to_string(),
+            entry_bid: num(f[6]),
+            entry_ask: num(f[7]),
+            entry_mid: num(f[8]),
+        });
+    }
+    Ok(out)
+}
+
+/// Keep the first sighting of each signal. Hourly scans re-journal the
+/// same market; grading every repeat would count one idea many times
+/// and flatter the t statistic.
+pub fn dedupe_journal(entries: Vec<JournalSignal>) -> Vec<JournalSignal> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for e in entries {
+        let key = if e.direction.ends_with("_set") {
+            format!("{}|event:{}|{}", e.kind, e.event_id, e.direction)
+        } else {
+            format!("{}|{}|{}", e.kind, e.slug, e.direction)
+        };
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Current reference prices for grading: per-slug mid (or resolution
+/// payoff when closed) and per-event summed mids across all legs.
+#[derive(Debug, Default)]
+pub struct GradeReference {
+    pub slug_price: HashMap<String, f64>,
+    pub slug_resolved: HashMap<String, bool>,
+    pub event_mid_sum: HashMap<String, f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GradedSignal {
+    pub kind: String,
+    /// Per-unit gain versus entry, before fees: closing-line value
+    /// while open, realised payoff once resolved. Positive means the
+    /// market moved the way the signal hypothesised, after paying
+    /// the entry spread.
+    pub clv: f64,
+    pub resolved: bool,
+}
+
+/// Grade directional signals; `observe` signals make no claim and are
+/// returned as a count, not graded. Entries whose market or event
+/// could not be re-fetched are counted as missing, never as zero.
+pub fn grade_signals(
+    entries: &[JournalSignal],
+    reference: &GradeReference,
+) -> (Vec<GradedSignal>, usize, usize) {
+    let mut graded = Vec::new();
+    let mut observe = 0usize;
+    let mut missing = 0usize;
+    for e in entries {
+        let clv = match e.direction.as_str() {
+            "long_yes" => match (e.entry_ask, reference.slug_price.get(&e.slug)) {
+                (Some(ask), Some(now)) => Some(now - ask),
+                _ => None,
+            },
+            "short_yes" => match (e.entry_bid, reference.slug_price.get(&e.slug)) {
+                (Some(bid), Some(now)) => Some(bid - now),
+                _ => None,
+            },
+            // Set signals grade mid-to-mid: the summed mid of a full
+            // leg set sits above 1 by the total spread, so charging
+            // entry bid/ask against it would report the spread, not
+            // the move. A locked arb's payoff lands at resolution.
+            "long_set" => match (e.entry_mid, reference.event_mid_sum.get(&e.event_id)) {
+                (Some(mid), Some(now)) => Some(now - mid),
+                _ => None,
+            },
+            "short_set" => match (e.entry_mid, reference.event_mid_sum.get(&e.event_id)) {
+                (Some(mid), Some(now)) => Some(mid - now),
+                _ => None,
+            },
+            _ => {
+                observe += 1;
+                continue;
+            }
+        };
+        match clv {
+            Some(clv) => graded.push(GradedSignal {
+                kind: e.kind.clone(),
+                clv,
+                resolved: reference
+                    .slug_resolved
+                    .get(&e.slug)
+                    .copied()
+                    .unwrap_or(false),
+            }),
+            None => missing += 1,
+        }
+    }
+    (graded, observe, missing)
+}
+
+/// Per-kind summary: (kind, n, mean CLV, t statistic, share positive,
+/// resolved count). The t is the guide's section 07/09 test: a mean
+/// without it is a screenshot, not evidence.
+pub fn grade_summary(graded: &[GradedSignal]) -> Vec<(String, usize, f64, f64, f64, usize)> {
+    let mut kinds: Vec<String> = Vec::new();
+    for g in graded {
+        if !kinds.contains(&g.kind) {
+            kinds.push(g.kind.clone());
+        }
+    }
+    kinds.sort();
+    kinds
+        .into_iter()
+        .map(|kind| {
+            let xs: Vec<f64> = graded
+                .iter()
+                .filter(|g| g.kind == kind)
+                .map(|g| g.clv)
+                .collect();
+            let n = xs.len();
+            let mean = xs.iter().sum::<f64>() / n as f64;
+            let var = if n > 1 {
+                xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64
+            } else {
+                0.0
+            };
+            let t = if var > 0.0 {
+                mean / (var.sqrt() / (n as f64).sqrt())
+            } else {
+                0.0
+            };
+            let positive = xs.iter().filter(|x| **x > 0.0).count() as f64 / n as f64;
+            let resolved = graded
+                .iter()
+                .filter(|g| g.kind == kind && g.resolved)
+                .count();
+            (kind, n, mean, t, positive, resolved)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -593,6 +851,8 @@ mod tests {
             neg_risk_other: false,
             event_id: "1".into(),
             event_title: "Event".into(),
+            closed: false,
+            outcome_price: None,
         }
     }
 
@@ -621,7 +881,7 @@ mod tests {
             market("b", 0.35, 0.37),
             market("c", 0.20, 0.22),
         ];
-        let signals = neg_risk_signals("Event", &legs, &config);
+        let signals = neg_risk_signals("Event", "9", &legs, &config);
         assert!(signals
             .iter()
             .any(|s| s.kind == "neg_risk_arb" && s.edge > 0.04));
@@ -632,14 +892,14 @@ mod tests {
             market("b", 0.30, 0.32),
             market("c", 0.15, 0.17),
         ];
-        let signals = neg_risk_signals("Event", &legs, &config);
+        let signals = neg_risk_signals("Event", "9", &legs, &config);
         assert!(signals.iter().any(|s| s.kind == "implied_residual"));
         assert!(!signals.iter().any(|s| s.kind == "neg_risk_arb"));
 
         // With Other present it becomes a lock.
         let mut legs = legs;
         legs[2].group_item = "Other".into();
-        let signals = neg_risk_signals("Event", &legs, &config);
+        let signals = neg_risk_signals("Event", "9", &legs, &config);
         assert!(signals.iter().any(|s| s.kind == "neg_risk_arb"));
     }
 
@@ -655,5 +915,58 @@ mod tests {
         assert!(signals.iter().any(|s| s.kind == "wide_spread"));
         assert!(signals.iter().any(|s| s.kind == "stale_book"));
         assert!(signals.iter().any(|s| s.kind == "longshot_bias"));
+    }
+
+    #[test]
+    fn journal_round_trips_entry_prices_and_grades_clv() {
+        let config = ScanConfig::default();
+        let longshot = market("long", 0.02, 0.03);
+        let signals = market_signals(&[longshot], &HashMap::new(), &config);
+        let csv = signals_to_csv(&signals, "1000");
+        // Same signal journaled again an hour later: dedupe keeps one.
+        let csv = format!(
+            "{csv}{}",
+            signals_to_csv(&signals, "4600")
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let entries = dedupe_journal(parse_signal_journal(&csv).unwrap());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].direction, "short_yes");
+        assert_eq!(entries[0].entry_bid, Some(0.02));
+
+        // Price fell to 0.01: selling YES at the 0.02 bid gained 1c.
+        let mut reference = GradeReference::default();
+        reference.slug_price.insert("long".into(), 0.01);
+        let (graded, observe, missing) = grade_signals(&entries, &reference);
+        assert_eq!((graded.len(), observe, missing), (1, 0, 0));
+        assert!((graded[0].clv - 0.01).abs() < 1e-9);
+        let summary = grade_summary(&graded);
+        assert_eq!(summary[0].1, 1);
+
+        // Old-format journals are refused, not silently misgraded.
+        assert!(parse_signal_journal("timestamp,kind,edge,slug,title,detail\n").is_err());
+    }
+
+    #[test]
+    fn set_signals_grade_against_event_mid_sum() {
+        let entry = JournalSignal {
+            timestamp: 1,
+            kind: "neg_risk_arb".into(),
+            edge: 0.01,
+            slug: "a".into(),
+            event_id: "9".into(),
+            direction: "short_set".into(),
+            entry_bid: Some(1.01),
+            entry_ask: Some(1.07),
+            entry_mid: Some(1.04),
+        };
+        let mut reference = GradeReference::default();
+        reference.event_mid_sum.insert("9".into(), 1.00);
+        let (graded, _, missing) = grade_signals(&[entry], &reference);
+        assert_eq!(missing, 0);
+        assert!((graded[0].clv - 0.04).abs() < 1e-9);
     }
 }

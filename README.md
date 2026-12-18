@@ -42,6 +42,11 @@ cargo build --release
 # BTC 15 minute digital option (guide section 15)
 ./target/release/edgewise btc --spot 100100 --strike 100000 --vol 0.50 --minutes 5 --ask 0.65
 
+# Scan Polymarket for stale and mispriced markets (paper only),
+# then grade the journaled signals against current prices
+./target/release/edgewise scan --journal signals.csv
+./target/release/edgewise scan-grade --journal signals.csv
+
 # Grade a forecast journal, simulate variance
 ./target/release/edgewise grade --journal journal.csv
 ./target/release/edgewise simulate --win-p 0.55 --price 0.50 --stake 0.02 --bets 500
@@ -145,8 +150,14 @@ zero-dependency Rust has no TLS) and flags, without placing orders:
   favorite-longshot bias lives. Candidates for measurement; the bias
   must be fitted on resolved markets before sizing anything.
 
-Signals journal to CSV with entry prices so later scans can grade
-closing line value before any real money is considered.
+Signals journal to CSV with structured entry prices (bid, ask, mid;
+sums across legs for set signals) and the hypothesised direction.
+`edgewise scan-grade --journal signals.csv` re-fetches each market or
+event, drops repeat sightings of the same signal, and reports per-kind
+mean closing-line value with its t statistic, or realised payoff once
+a market has resolved. Wide-spread and stale-book signals make no
+directional claim, so they are counted, not graded. Signals that
+cannot be re-fetched are counted as missing, never as zero.
 
 ## Honest limits
 
@@ -156,8 +167,9 @@ closing line value before any real money is considered.
   gated edges, fractional Kelly, and grading that cannot flatter you.
 - Strengths decay at 0.997 per match so old squads fade. See
   BACKTEST.md for the real-data verdict: close to the market on
-  Brier, no proven betting edge. No xG, lineups, injuries, rest days or
-  motivation. Those are the obvious next inputs, in that order.
+  Brier, no proven betting edge. xG strengths, rest days and
+  availability multipliers are in; availability is unvalidated (no
+  free historical lineup data), and motivation is not modelled.
 - One league at a time; strengths are not comparable across leagues.
 - Model error defaults to 3 points. If your true error is larger, the
   gate is too kind. Measure it from the journal calibration and set

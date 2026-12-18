@@ -12,7 +12,8 @@ use edgewise::market::{
     overround, prob_to_decimal_odds, Quote, RiskConfig,
 };
 use edgewise::polymarket::{
-    fetch, market_signals, neg_risk_signals, parse_event_markets, parse_markets, signals_to_csv,
+    dedupe_journal, fetch, grade_signals, grade_summary, market_signals, neg_risk_signals,
+    parse_event_markets, parse_markets, parse_signal_journal, signals_to_csv, GradeReference,
     PolyMarket, ScanConfig, Signal,
 };
 use edgewise::trade::{evaluate, Action, Candidate};
@@ -66,7 +67,9 @@ fn usage() {
          \x20          [--model strengths|dixon-coles] [--xg-weight 1.0] [--rest-coef 0.0] [--half-life 365]\n\
          \x20 btc      --spot 100100 --strike 100000 --vol 0.50 --minutes 5 [--ask 0.65]\n\
          \x20 grade    --journal journal.csv [--out-of-sample]\n\
-         \x20 simulate --win-p 0.55 --price 0.50 --stake 0.02 --bets 500\n\n\
+         \x20 simulate --win-p 0.55 --price 0.50 --stake 0.02 --bets 500\n\
+         \x20 scan     [--limit 500] [--journal signals.csv] [--state scan_state.csv]\n\
+         \x20 scan-grade --journal signals.csv\n\n\
          Shared risk flags: --kelly-fraction 0.25 --max-trade 0.05 --max-theme 0.15\n\
          \x20 --model-error 0.03 --fee 0.0 --days 30"
     );
@@ -559,6 +562,7 @@ fn main() {
         "btc" => cmd_btc(&f),
         "grade" => cmd_grade(&f),
         "scan" => cmd_scan(&f),
+        "scan-grade" => cmd_scan_grade(&f),
         "simulate" => cmd_simulate(&f),
         _ => usage(),
     }
@@ -653,7 +657,7 @@ fn cmd_scan(f: &HashMap<String, String>) {
         for id in event_ids.iter().take(25) {
             let url = format!("https://gamma-api.polymarket.com/events/{id}");
             if let Ok((title, legs)) = fetch(&url).and_then(|t| parse_event_markets(&t)) {
-                signals.extend(neg_risk_signals(&title, &legs, &config));
+                signals.extend(neg_risk_signals(&title, id, &legs, &config));
             }
         }
     }
@@ -723,4 +727,99 @@ fn cmd_scan(f: &HashMap<String, String>) {
     if std::fs::write(&state_path, state).is_ok() {
         println!("State saved to {state_path} for stale and CLV checks");
     }
+}
+
+/// Grade a scanner journal against current prices: closing-line
+/// value while markets are open, realised payoff once resolved.
+/// Directional signals only; wide-spread and stale-book signals make
+/// no directional claim and are counted, not graded.
+fn cmd_scan_grade(f: &HashMap<String, String>) {
+    let path = match f.get("journal") {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("usage: edgewise scan-grade --journal signals.csv");
+            exit(1);
+        }
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        eprintln!("cannot read {path}: {e}");
+        exit(1);
+    });
+    let entries = match parse_signal_journal(&text) {
+        Ok(v) => dedupe_journal(v),
+        Err(e) => {
+            eprintln!("{e}");
+            exit(1);
+        }
+    };
+    println!(
+        "{} unique signals in journal (repeats from later scans dropped)",
+        entries.len()
+    );
+
+    let mut reference = GradeReference::default();
+    let mut slugs: Vec<String> = Vec::new();
+    let mut event_ids: Vec<String> = Vec::new();
+    for e in &entries {
+        if e.direction.ends_with("_set") {
+            if !e.event_id.is_empty() && !event_ids.contains(&e.event_id) {
+                event_ids.push(e.event_id.clone());
+            }
+        } else if e.direction != "observe" && !slugs.contains(&e.slug) {
+            slugs.push(e.slug.clone());
+        }
+    }
+    for slug in &slugs {
+        // The slug lookup hides closed markets unless asked, and
+        // resolved markets are exactly the ones worth grading.
+        let mut markets = fetch(&format!(
+            "https://gamma-api.polymarket.com/markets?slug={slug}"
+        ))
+        .and_then(|t| parse_markets(&t))
+        .unwrap_or_default();
+        if markets.is_empty() {
+            markets = fetch(&format!(
+                "https://gamma-api.polymarket.com/markets?slug={slug}&closed=true"
+            ))
+            .and_then(|t| parse_markets(&t))
+            .unwrap_or_default();
+        }
+        if let Some(m) = markets.first() {
+            let price = if m.closed {
+                m.outcome_price.or_else(|| m.mid())
+            } else {
+                m.mid()
+            };
+            if let Some(price) = price {
+                reference.slug_price.insert(slug.clone(), price);
+                reference.slug_resolved.insert(slug.clone(), m.closed);
+            }
+        }
+    }
+    for id in &event_ids {
+        let url = format!("https://gamma-api.polymarket.com/events/{id}");
+        if let Ok((_, legs)) = fetch(&url).and_then(|t| parse_event_markets(&t)) {
+            if !legs.is_empty() {
+                reference
+                    .event_mid_sum
+                    .insert(id.clone(), legs.iter().filter_map(|m| m.mid()).sum());
+            }
+        }
+    }
+
+    let (graded, observe, missing) = grade_signals(&entries, &reference);
+    for (kind, n, mean, t, positive, resolved) in grade_summary(&graded) {
+        println!(
+            "{kind}: n={n} mean CLV {:+.2}c, t={t:.2}, {:.0}% positive, {resolved} resolved",
+            mean * 100.0,
+            positive * 100.0
+        );
+    }
+    println!(
+        "graded {}, observe-only {observe}, could not re-fetch {missing} (counted, not zeroed)",
+        graded.len()
+    );
+    println!("Before fees. Entry spread is already charged, so grading minutes");
+    println!("after a scan mostly measures that spread. A t under about 3 is");
+    println!("not evidence yet (guide sections 07-09).");
 }
