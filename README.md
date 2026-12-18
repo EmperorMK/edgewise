@@ -127,6 +127,27 @@ CLV t of 4.9, the BTC 74% and 9c edge, and the variance simulation
   matches only, graded against the base rate and the market, with
   simulated bets only where the gate passes.
 
+## Polymarket paper scanner
+
+`edgewise scan` reads the public Gamma API (via curl, since
+zero-dependency Rust has no TLS) and flags, without placing orders:
+
+- **Neg-risk arbitrage**: selling every YES leg when bids sum above 1
+  locks a profit whoever wins. Buying every leg below 1 only locks
+  when an "Other" outcome makes the set exhaustive; otherwise the
+  gap is reported as the implied price of an unlisted winner, which
+  is a view, not an arb. Fees and capital lockup time still apply.
+- **Wide spreads**: market-making candidates, half-spread per fill
+  before adverse selection.
+- **Stale books**: last trade outside the book, or mid unchanged
+  since the previous scan despite volume (state file).
+- **Longshot and favorite buckets**: extreme prices where the
+  favorite-longshot bias lives. Candidates for measurement; the bias
+  must be fitted on resolved markets before sizing anything.
+
+Signals journal to CSV with entry prices so later scans can grade
+closing line value before any real money is considered.
+
 ## Honest limits
 
 - Beating a bookmaker's closing line with a goals model is hard; the

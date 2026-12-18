@@ -11,6 +11,10 @@ use edgewise::market::{
     arbitrage_profit, decimal_odds_to_prob, fair_probabilities, fair_probabilities_power,
     overround, prob_to_decimal_odds, Quote, RiskConfig,
 };
+use edgewise::polymarket::{
+    fetch, market_signals, neg_risk_signals, parse_event_markets, parse_markets, signals_to_csv,
+    PolyMarket, ScanConfig, Signal,
+};
 use edgewise::trade::{evaluate, Action, Candidate};
 use std::collections::HashMap;
 use std::process::exit;
@@ -554,7 +558,169 @@ fn main() {
         "backtest" => cmd_backtest(&f),
         "btc" => cmd_btc(&f),
         "grade" => cmd_grade(&f),
+        "scan" => cmd_scan(&f),
         "simulate" => cmd_simulate(&f),
         _ => usage(),
+    }
+}
+
+fn cmd_scan(f: &HashMap<String, String>) {
+    let config = ScanConfig {
+        min_spread: num(f, "min-spread", 0.04),
+        min_liquidity: num(f, "min-liquidity", 1000.0),
+        ..ScanConfig::default()
+    };
+    let limit = num(f, "limit", 500.0) as usize;
+
+    // Previous scan mids, for the unchanged-price stale check and CLV.
+    let state_path = f
+        .get("state")
+        .cloned()
+        .unwrap_or_else(|| "scan_state.csv".into());
+    let mut previous_mids: HashMap<String, f64> = HashMap::new();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(text) = std::fs::read_to_string(&state_path) {
+        // First line: timestamp,<unix secs>. The unchanged-mid stale
+        // check only means anything if the state is at least an hour old.
+        let state_age = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("timestamp,"))
+            .and_then(|t| t.parse::<u64>().ok())
+            .map(|t| now_secs.saturating_sub(t))
+            .unwrap_or(0);
+        if state_age >= 3600 {
+            for line in text.lines().skip(1) {
+                if let Some((slug, mid)) = line.rsplit_once(',') {
+                    if let Ok(mid) = mid.parse() {
+                        previous_mids.insert(slug.to_string(), mid);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut markets: Vec<PolyMarket> = Vec::new();
+    if let Some(path) = f.get("file") {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("cannot read {path}: {e}");
+            std::process::exit(1);
+        });
+        markets = parse_markets(&text).unwrap_or_else(|e| {
+            eprintln!("cannot parse {path}: {e}");
+            std::process::exit(1);
+        });
+    } else {
+        let mut offset = 0;
+        while markets.len() < limit {
+            let url = format!(
+                "https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=100&offset={offset}&order=volume24hr&ascending=false"
+            );
+            match fetch(&url).and_then(|t| parse_markets(&t)) {
+                Ok(page) => {
+                    if page.is_empty() {
+                        break;
+                    }
+                    markets.extend(page);
+                    offset += 100;
+                }
+                Err(e) => {
+                    eprintln!("fetch failed at offset {offset}: {e}");
+                    break;
+                }
+            }
+        }
+    }
+    println!("Scanned {} markets (paper only, no orders)", markets.len());
+
+    let mut signals: Vec<Signal> = market_signals(&markets, &previous_mids, &config);
+
+    // Neg-risk events need their full leg set; fetch each event seen.
+    if f.get("file").is_none() {
+        let mut event_ids: Vec<String> = Vec::new();
+        for m in &markets {
+            if m.neg_risk && !m.event_id.is_empty() && !event_ids.contains(&m.event_id) {
+                event_ids.push(m.event_id.clone());
+            }
+        }
+        println!(
+            "Checking {} neg-risk events for locked arbitrage",
+            event_ids.len().min(25)
+        );
+        for id in event_ids.iter().take(25) {
+            let url = format!("https://gamma-api.polymarket.com/events/{id}");
+            if let Ok((title, legs)) = fetch(&url).and_then(|t| parse_event_markets(&t)) {
+                signals.extend(neg_risk_signals(&title, &legs, &config));
+            }
+        }
+    }
+
+    signals.sort_by(|a, b| {
+        b.edge
+            .partial_cmp(&a.edge)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for s in &signals {
+        *counts.entry(s.kind).or_default() += 1;
+    }
+    let mut kinds: Vec<_> = counts.iter().collect();
+    kinds.sort();
+    for (kind, n) in kinds {
+        println!("  {kind}: {n}");
+    }
+    // Locked arbitrage first, then the rest by edge.
+    let priority = |kind: &str| match kind {
+        "neg_risk_arb" => 0,
+        "implied_residual" => 1,
+        "wide_spread" => 2,
+        "stale_book" => 3,
+        _ => 4,
+    };
+    let mut display = signals.clone();
+    display.sort_by(|a, b| {
+        priority(a.kind).cmp(&priority(b.kind)).then(
+            b.edge
+                .partial_cmp(&a.edge)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+    });
+    for s in display.iter().take(25) {
+        println!("[{}] {} | {}", s.kind, s.title, s.detail);
+    }
+
+    // Journal signals and save state for the next scan's CLV check.
+    let timestamp = now_secs.to_string();
+    if let Some(path) = f.get("journal") {
+        let csv = signals_to_csv(&signals, &timestamp);
+        let body = if std::path::Path::new(path).exists() {
+            csv.lines().skip(1).collect::<Vec<_>>().join("\n") + "\n"
+        } else {
+            csv
+        };
+        use std::io::Write;
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                let _ = file.write_all(body.as_bytes());
+                println!("Journaled {} signals to {path}", signals.len());
+            }
+            Err(e) => eprintln!("cannot write journal {path}: {e}"),
+        }
+    }
+    let mut state = format!("timestamp,{now_secs}\nslug,mid\n");
+    for m in &markets {
+        if let Some(mid) = m.mid() {
+            state.push_str(&format!("{},{:.4}\n", m.slug, mid));
+        }
+    }
+    if std::fs::write(&state_path, state).is_ok() {
+        println!("State saved to {state_path} for stale and CLV checks");
     }
 }

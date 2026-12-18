@@ -31,6 +31,7 @@ pub mod football;
 pub mod grade;
 pub mod journal;
 pub mod market;
+pub mod polymarket;
 pub mod prob;
 pub mod sim;
 pub mod trade;
