@@ -1,0 +1,17 @@
+[package]
+name = "edgewise"
+version = "0.1.0"
+edition = "2021"
+description = "Statistics-first prediction market and football trading model: fair probabilities, edge gates, fractional Kelly, calibration, CLV and paper trading"
+license = "MIT"
+
+[lib]
+name = "edgewise"
+path = "src/lib.rs"
+
+[[bin]]
+name = "edgewise"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
